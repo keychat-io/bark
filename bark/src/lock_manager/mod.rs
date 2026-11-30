@@ -282,6 +282,7 @@ mod test {
 			dir: None,
 		});
 
+		// Tests need distinct keys because this backend shares its keyspace.
 		v.push(TestBackend {
 			name: "Memory",
 			mgr: Arc::new(memory::MemoryLockManager::new()),
@@ -331,12 +332,14 @@ mod test {
 
 	#[tokio::test]
 	async fn try_lock_returns_none_when_held() {
+		const KEY: &str = "test.try-lock-reacquire";
+
 		for tb in managers() {
-			let g = tb.mgr.lock("k", TEST_TIMEOUT).await.unwrap();
-			let busy = tb.mgr.try_lock("k").await;
+			let g = tb.mgr.lock(KEY, TEST_TIMEOUT).await.unwrap();
+			let busy = tb.mgr.try_lock(KEY).await;
 			assert!(busy.is_none(), "{}: second try_lock should be blocked", tb.name);
 			drop(g);
-			let g2 = tb.mgr.try_lock("k").await;
+			let g2 = tb.mgr.try_lock(KEY).await;
 			assert!(g2.is_some(), "{}: try_lock should succeed after release", tb.name);
 		}
 	}
@@ -351,14 +354,16 @@ mod test {
 
 	#[tokio::test]
 	async fn lock_returns_timeout_error() {
+		const KEY: &str = "test.lock-timeout";
+
 		for tb in managers() {
-			let _held = tb.mgr.lock("k", TEST_TIMEOUT).await.unwrap();
+			let _held = tb.mgr.lock(KEY, TEST_TIMEOUT).await.unwrap();
 
 			// Acquire from another task so holding `_held` doesn't block
 			// the test on its own memory-mutex wait.
 			let mgr = Arc::clone(&tb.mgr);
 			let result = tokio::spawn(async move {
-				mgr.lock("k", Duration::from_millis(150)).await
+				mgr.lock(KEY, Duration::from_millis(150)).await
 			}).await.unwrap();
 
 			assert!(result.is_err(), "{}: expected timeout, got {:?}", tb.name, result);
@@ -368,12 +373,14 @@ mod test {
 
 	#[tokio::test]
 	async fn waiter_unblocks_after_drop() {
+		const KEY: &str = "test.waiter-unblocks";
+
 		for tb in managers() {
-			let g = tb.mgr.lock("k", TEST_TIMEOUT).await.unwrap();
+			let g = tb.mgr.lock(KEY, TEST_TIMEOUT).await.unwrap();
 
 			let mgr = Arc::clone(&tb.mgr);
 			let waiter = tokio::spawn(async move {
-				mgr.lock("k", TEST_TIMEOUT).await.unwrap()
+				mgr.lock(KEY, TEST_TIMEOUT).await.unwrap()
 			});
 
 			bark_runtime::sleep(Duration::from_millis(150)).await;
