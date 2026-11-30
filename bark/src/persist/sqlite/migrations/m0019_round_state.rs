@@ -63,4 +63,3 @@ impl Migration for Migration0019 {
 		Ok(())
 	}
 }
-

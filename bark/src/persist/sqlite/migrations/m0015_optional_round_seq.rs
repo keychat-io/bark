@@ -107,4 +107,3 @@ impl Migration for Migration0015 {
 		Ok(())
 	}
 }
-

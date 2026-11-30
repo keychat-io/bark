@@ -44,8 +44,15 @@ const LN_RECV_NAMESPACE: &str = "ln_recv";
 /// receive and claim preparation.
 const LIGHTNING_PREPARE_CLAIM_DELTA: BlockDelta = BlockDelta::new(2);
 
+/// Additional blocks for cooperative retries before the exit must start.
+const LIGHTNING_COOPERATIVE_RETRY_DELTA: BlockDelta = BlockDelta::new(2);
+
 /// How long to sleep between polls while waiting for an inbound payment
 const AWAITING_PAYMENT_POLL_INTERVAL: Duration = Duration::from_secs(4);
+
+// Resolve a stalled cosign call inside the receive drive so the armed
+// checkpoint can record its uncertain disclosure and retry disposition.
+const RECEIVE_CLAIM_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Grace past the bolt11 invoice expiry before an unpaid receive is
 /// reaped, to avoid racing a payment that lands right at the boundary.
@@ -93,6 +100,17 @@ pub struct LightningReceive {
 	/// budget spans restarts. `0` for checkpoints predating this field.
 	#[serde(default)]
 	pub claim_attempts: u32,
+	/// The post-disclosure claim RPC rejected the cooperative claim.
+	#[serde(default)]
+	pub claim_refused: bool,
+	/// A claim request was armed before disclosing the preimage. After a crash
+	/// its delivery is uncertain, so the receive can no longer be abandoned
+	/// or unilaterally exited based on this flag alone.
+	#[serde(default)]
+	pub disclosure_pending: bool,
+	/// Recovery eligibility has already been offered to the enclosing driver.
+	#[serde(default)]
+	pub recovery_eligibility_observed: bool,
 }
 
 impl LightningReceive {
@@ -137,43 +155,73 @@ impl WalletAction for LightningReceive {
 			Progress::HtlcsReady(htlcs) => {
 				// Preimage not revealed yet: if we can no longer finish a
 				// unilateral claim in time, abandon rather than commit.
-				if is_htlc_claim_window_closed(wallet, htlcs).await.retry()? {
+				let (tip, safety) = htlc_claim_window(wallet, htlcs).await.retry()?;
+				if tip > safety {
+					if self.disclosure_pending {
+						if server_reports_disclosed_receive(wallet, self.payment_hash).await? {
+							let progress = Progress::PreimageRevealed(htlcs.clone());
+							return Ok(Advance::Next(LightningReceive { progress, ..self }));
+						}
+						return Ok(Advance::Park {
+							state: self, wake_after: None,
+							error: Some(anyhow!("claim window closed while preimage disclosure is uncertain")),
+						});
+					}
 					abandon_lightning_receive(wallet, &self, htlcs).await.retry()?;
 					return Ok(Advance::Done);
 				}
 
 				// Preparing the claim can fail without consequence.
 				let claim = prepare_lightning_receive_claim(wallet, &self, htlcs).await?;
+				if wallet.chain().tip().await.retry()? > safety {
+					return Ok(Advance::Next(self));
+				}
+				if !self.disclosure_pending {
+					let armed = LightningReceive { disclosure_pending: true, ..self.clone() };
+					wallet.inner.db.upsert_wallet_action_checkpoint(&armed.id(), &armed.into())
+						.await.retry()?;
+				}
 				// In the claim the preimage is revealed so failures are handled carefully.
 				match claim_lightning_receive_htlcs(wallet, &self, htlcs, claim).await {
 					Ok(None) => return Ok(Advance::Done),
 					Ok(Some(delivery)) => Progress::Delivering(delivery),
 					Err(e) => {
-						// Preimage is out but a post-reveal step failed. Park
-						// past the point of no return (PreimageRevealed never
-						// abandons) and retry the idempotent claim later,
-						// unless the claim retry budget is zero.
+						let claim_refused = matches!(&e, AdvanceError::Abort(_));
 						let e = e.into_anyhow();
-						warn!("lightning receive {} failed after revealing preimage, \
-							retrying claim: {:#}", self.payment_hash, e);
-						let budget = wallet.config().lightning_receive_claim_retries;
-						return Ok(Advance::Park {
-							state: LightningReceive {
-								progress: Progress::PreimageRevealed(htlcs.clone()),
-								..self
-							},
-							wake_after: (budget > 0).then_some(BASE_RETRY_BACKOFF),
-							error: Some(e),
-						});
+						let htlcs = htlcs.clone();
+						let revealed = LightningReceive {
+							progress: Progress::PreimageRevealed(htlcs),
+							..self
+						};
+						return Ok(revealed.after_claim_failure(wallet, claim_refused, false, e));
 					},
 				}
 			},
 			Progress::PreimageRevealed(htlcs) => {
+				if wallet.lightning_recovery_handoff_exists(htlcs.movement_id).await.retry()? {
+					return Ok(Advance::Park { state: self, wake_after: None, error: None });
+				}
+				let (tip, safety) = htlc_claim_window(wallet, htlcs).await.retry()?;
+				// Offer maintenance the first chance at the actual granted cutoff.
+				// If no handoff could be funded, a later drive can still cooperate
+				// under the same action lock while the original HTLCs are ours.
+				if !self.recovery_eligibility_observed
+					&& (tip >= safety || self.claim_recovery_due(wallet.config()))
+				{
+					return Ok(self.offer_recovery());
+				}
 				// Retrying claim.
 				let claim = prepare_lightning_receive_claim(wallet, &self, htlcs).await?;
-				match claim_lightning_receive_htlcs(wallet, &self, htlcs, claim).await? {
-					None => return Ok(Advance::Done),
-					Some(delivery) => Progress::Delivering(delivery),
+				if !self.recovery_eligibility_observed && wallet.chain().tip().await.retry()? >= safety {
+					return Ok(self.offer_recovery());
+				}
+				match claim_lightning_receive_htlcs(wallet, &self, htlcs, claim).await {
+					Ok(None) => return Ok(Advance::Done),
+					Ok(Some(delivery)) => Progress::Delivering(delivery),
+					Err(AdvanceError::Abort(error)) => {
+						return Ok(self.after_claim_failure(wallet, true, true, error));
+					},
+					Err(error) => return Err(error),
 				}
 			},
 			Progress::Delivering(delivery) => {
@@ -206,6 +254,9 @@ impl WalletAction for LightningReceive {
 			// the step.
 			Progress::AwaitingPayment => Advance::Retry { state: self, error },
 			Progress::HtlcsReady(htlcs) => {
+				if self.disclosure_pending {
+					return Advance::Retry { state: self, error };
+				}
 				if or_retry!(self, is_htlc_claim_window_closed(wallet, htlcs).await) {
 					or_retry!(self, abandon_lightning_receive(wallet, &self, htlcs).await);
 					Advance::Failed(error.context("HTLC claim window closed, abandoning"))
@@ -213,7 +264,8 @@ impl WalletAction for LightningReceive {
 					Advance::Retry { state: self, error }
 				}
 			},
-			Progress::PreimageRevealed(_) | Progress::Delivering(_) => {
+			Progress::PreimageRevealed(_) => self.after_claim_failure(wallet, false, true, error),
+			Progress::Delivering(_) => {
 				let budget = u32::from(wallet.config().lightning_receive_claim_retries);
 				let state = LightningReceive {
 					claim_attempts: self.claim_attempts.saturating_add(1),
@@ -242,6 +294,9 @@ impl WalletAction for LightningReceive {
 			// Preimage not revealed yet: abandon locally (the inbound HTLC
 			// times out and the sender is refunded).
 			Progress::HtlcsReady(htlcs) => {
+				if self.disclosure_pending {
+					return Advance::Park { state: self, wake_after: None, error: Some(error) };
+				}
 				error!("Server rejected lightning receive claim before \
 					preimage disclosure, abandoning",
 			);
@@ -255,6 +310,39 @@ impl WalletAction for LightningReceive {
 	}
 }
 
+impl LightningReceive {
+	pub(crate) fn claim_recovery_due(&self, config: &Config) -> bool {
+		self.claim_refused || self.claim_attempts >= u32::from(config.lightning_receive_claim_retries)
+	}
+
+	fn offer_recovery(self) -> Advance<Self> {
+		let state = LightningReceive { recovery_eligibility_observed: true, ..self };
+		Advance::Park { state, wake_after: None, error: None }
+	}
+
+	fn after_claim_failure(
+		self, wallet: &Wallet, refused: bool, retried: bool, error: anyhow::Error,
+	)
+		-> Advance<Self>
+	{
+		let mut state = LightningReceive {
+			claim_attempts: self.claim_attempts.saturating_add(u32::from(retried)),
+			claim_refused: self.claim_refused || refused,
+			..self
+		};
+		let recovery_due = state.claim_recovery_due(wallet.config());
+		state.recovery_eligibility_observed |= recovery_due;
+		if !recovery_due && retried {
+			return Advance::Retry { state, error };
+		}
+		Advance::Park {
+			wake_after: (!recovery_due).then_some(BASE_RETRY_BACKOFF),
+			state,
+			error: Some(error),
+		}
+	}
+}
+
 /// The phases of an incoming lightning receive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Progress {
@@ -264,12 +352,9 @@ pub enum Progress {
 	/// movement is created. The preimage has NOT been revealed yet, so the
 	/// receive is still cancellable.
 	HtlcsReady(Htlcs),
-	/// The preimage has been revealed via the claim RPC in
-	/// exchange of pubkey VTXOs.
-	/// Past the point of no return — the receive can no longer be
-	/// cancelled. On failure we leave it pending rather than auto-exit;
-	/// the caller falls back to an on-chain exit via
-	/// `Wallet::attempt_lightning_receive_exit`.
+	/// The claim RPC disclosed the preimage. A cooperating server can
+	/// still complete the receive. Refusal, the retry limit, or the safety
+	/// height can make its exact HTLCs eligible for an on-chain exit.
 	PreimageRevealed(Htlcs),
 	/// The claim outputs are cosigned and held locked; they still need
 	/// to be forwarded to the claim destination's mailbox. Only entered
@@ -347,19 +432,10 @@ pub(crate) async fn start_lightning_receive(
 	// - vtxo exit delta + htlc expiry delta (time to exit the vtxo before the htlc expires)
 	// - vtxo exit margin (time to exit the vtxo before the htlc expires)
 	// - htlc recv claim delta (time to claim the htlc before it expires)
-	let requested_min_cltv_delta = ark_info.vtxo_exit_delta
-		.checked_add(ark_info.htlc_expiry_delta)
-		.and_then(|v| v.checked_add(config.vtxo_exit_margin))
-		.and_then(|v| v.checked_add(config.htlc_recv_claim_delta))
-		.and_then(|v| v.checked_add(LIGHTNING_PREPARE_CLAIM_DELTA))
-		.context("HTLC CLTV delta components sum overflows")?;
-
-	if requested_min_cltv_delta > ark_info.max_user_invoice_cltv_delta {
-		bail!("HTLC CLTV delta ({}) is greater than Server's max HTLC recv CLTV delta: {}",
-			requested_min_cltv_delta,
-			ark_info.max_user_invoice_cltv_delta,
-		);
-	}
+	let (minimum_cltv_delta, requested_cltv_delta) = requested_receive_cltv_delta(
+		ark_info.vtxo_exit_delta, ark_info.htlc_expiry_delta,
+		ark_info.max_user_invoice_cltv_delta, config,
+	)?;
 
 	let preimage = Preimage::random();
 	let payment_hash = preimage.compute_payment_hash();
@@ -375,7 +451,7 @@ pub(crate) async fn start_lightning_receive(
 	let req = protos::StartLightningReceiveRequest {
 		payment_hash: payment_hash.to_vec(),
 		amount_sat: amount.to_sat(),
-		min_cltv_delta: requested_min_cltv_delta.into(),
+		min_cltv_delta: requested_cltv_delta.into(),
 		mailbox_id: Some(mailbox_id.serialize()),
 		description,
 		expiry_secs: expiry.map(|e| e.as_secs()),
@@ -397,19 +473,36 @@ pub(crate) async fn start_lightning_receive(
 			);
 		}
 	}
-
-
+	// Use the signed invoice to limit the optional slack without changing the
+	// prior minimum. The granted HTLCs must still meet the actual exit budget.
+	let invoice_delta = invoice.min_final_cltv_expiry_delta()
+		.saturating_sub(u64::from(ark_info.htlc_expiry_delta.to_u16()));
+	let htlc_recv_cltv_delta = BlockDelta::try_from(invoice_delta).unwrap_or(BlockDelta::MAX)
+		.clamp(minimum_cltv_delta, requested_cltv_delta);
 	Ok(LightningReceive {
 		invoice,
 		payment_hash,
 		payment_preimage: preimage,
-		htlc_recv_cltv_delta: requested_min_cltv_delta,
+		htlc_recv_cltv_delta,
 		anti_dos_token: token,
 		claim_destination,
 		key_index,
 		progress: Progress::AwaitingPayment,
 		claim_attempts: 0,
+		claim_refused: false,
+		disclosure_pending: false,
+		recovery_eligibility_observed: false,
 	})
+}
+
+async fn server_reports_disclosed_receive(wallet: &Wallet, payment_hash: PaymentHash)
+	-> Result<bool, AdvanceError>
+{
+	let (mut srv, _) = wallet.require_server().await.retry()?;
+	let status = srv.client.check_lightning_receive(protos::CheckLightningReceiveRequest {
+		hash: payment_hash.to_vec(), wait: false,
+	}).await.retry_unless_rejected()?.into_inner().status;
+	Ok(status == protos::LightningReceiveStatus::Settled as i32)
 }
 
 /// Build the anti-dos proof for a claim: an explicit token if the caller
@@ -471,7 +564,7 @@ async fn check_incoming_lightning_payment(
 
 /// The number of blocks we need, counted from now, to claim an HTLC-recv
 /// vtxo unilaterally once the server refuses to cosign.
-fn htlc_recv_exit_blocks_needed(
+pub(crate) fn htlc_recv_exit_blocks_needed(
 	exit_delta: BlockDelta,
 	htlc_expiry_delta: BlockDelta,
 	config: &Config,
@@ -481,6 +574,27 @@ fn htlc_recv_exit_blocks_needed(
 		.and_then(|v| v.checked_add(config.vtxo_exit_margin))
 		.and_then(|v| v.checked_add(config.htlc_recv_claim_delta))
 		.context("HTLC recv exit delta components sum overflows")
+}
+
+fn requested_receive_cltv_delta(
+	exit_delta: BlockDelta, htlc_expiry_delta: BlockDelta, max: BlockDelta, config: &Config,
+) -> anyhow::Result<(BlockDelta, BlockDelta)> {
+	let minimum = htlc_recv_exit_blocks_needed(exit_delta, htlc_expiry_delta, config)?
+		.checked_add(LIGHTNING_PREPARE_CLAIM_DELTA)
+		.context("HTLC CLTV delta components sum overflows")?;
+	ensure!(minimum <= max,
+		"HTLC CLTV delta ({minimum}) is greater than Server's max HTLC recv CLTV delta: {max}");
+	let slack = max.saturating_sub(minimum).min(LIGHTNING_COOPERATIVE_RETRY_DELTA);
+	Ok((minimum, minimum + slack))
+}
+
+pub(crate) fn htlc_recv_exit_safety_height(
+	tree_expiry: BlockHeight, exit_delta: BlockDelta, htlc_expiry: BlockHeight,
+	htlc_expiry_delta: BlockDelta, config: &Config,
+) -> anyhow::Result<BlockHeight> {
+	let needed = htlc_recv_exit_blocks_needed(exit_delta, htlc_expiry_delta, config)?;
+	Ok(htlc_expiry.saturating_sub(needed)
+		.min(tree_expiry.saturating_sub(htlc_recv_tree_blocks_needed(config))))
 }
 
 /// The HTLC-recv expiry to request when claiming. Leaves out
@@ -573,6 +687,9 @@ async fn prepare_lightning_receive_htlcs(
 			if p.user_pubkey != keypair.public_key() {
 				abort!("invalid pubkey on HTLC VTXOs received from server: {}", p.user_pubkey);
 			}
+			if p.htlc_expiry_delta > ark_info.htlc_expiry_delta {
+				abort!("HTLC VTXO expiry delta exceeds the advertised delay");
+			}
 			// NB: p.htlc_expiry isn't compared against the freshly computed
 			// htlc_recv_expiry: the server hands back the first attempt's
 			// grant, so any block mined since would fail on every retry. The
@@ -644,7 +761,7 @@ async fn prepare_lightning_receive_htlcs(
 				.context("htlc amount out of range").abort()?)
 			.fee(fee)
 			.metadata(LightningMovement::metadata(
-				payment_hash, &vtxos, Some(recv.payment_preimage),
+				payment_hash, &vtxos, None,
 			))
 			.received_on([MovementDestination::new(recv.invoice.clone().into(), received)]),
 	).await.context("failed to create lightning receive movement").retry()?;
@@ -684,16 +801,25 @@ async fn prepare_lightning_receive_claim(
 	let inputs = wallet.inner.db.get_full_vtxos(&input_ids).await
 		.context("failed to hydrate htlc input vtxos").retry()?;
 
-	let mut keypairs = Vec::with_capacity(inputs.len());
-	for v in &inputs {
-		keypairs.push(wallet.get_vtxo_key(v).await.retry()?);
+	// Cooperative cosigning uses the already validated receive key. Looking
+	// up an on-chain witness here would require preimage disclosure first.
+	let receive_key = wallet.peek_keypair(recv.key_index).await.retry()?;
+	for input in &inputs {
+		let (payment_hash, user_pubkey) = match input.policy() {
+			VtxoPolicy::ServerHtlcRecv(p) => (p.payment_hash, p.user_pubkey),
+			VtxoPolicy::ServerHtlcRecv_v0(p) => (p.payment_hash, p.user_pubkey),
+			_ => abort!("unexpected Lightning receive HTLC policy"),
+		};
+		if payment_hash != recv.payment_hash || user_pubkey != receive_key.public_key() {
+			abort!("claim input does not match the Lightning receive");
+		}
 	}
+	let keypairs = vec![receive_key; inputs.len()];
 
 	let receive_policy = if let Some(destination) = recv.claim_destination.as_ref() {
 		destination.policy().clone()
 	} else {
-		let claim_key = wallet.peek_keypair(recv.key_index).await.retry()?.public_key();
-		VtxoPolicy::new_pubkey(claim_key)
+		VtxoPolicy::new_pubkey(receive_key.public_key())
 	};
 	trace!("ln claim arkoor params: inputs: {:?}; policy: {:?}", input_ids, receive_policy);
 	// The claim is built from our own stored vtxos, so failing to build it
@@ -728,11 +854,15 @@ async fn claim_lightning_receive_htlcs(
 
 	info!("Claiming arkoor against payment preimage for {}", recv.payment_hash);
 	let package_cosign_request = protos::ArkoorPackageCosignRequest::from(builder.cosign_request());
-	let resp = srv.client.claim_lightning_receive(protos::ClaimLightningReceiveRequest {
+	let request = protos::ClaimLightningReceiveRequest {
 		payment_hash: recv.payment_hash.to_byte_array().to_vec(),
 		payment_preimage: recv.payment_preimage.to_vec(),
 		cosign_request: Some(package_cosign_request),
-	}).await.retry_unless_rejected()?.into_inner();
+	};
+	let resp = bark_runtime::timeout(RECEIVE_CLAIM_RPC_TIMEOUT,
+		srv.client.claim_lightning_receive(request),
+	).await.context("timed out waiting for Lightning receive claim cosign").retry()?
+		.retry_unless_rejected()?.into_inner();
 
 	// The preimage is out, so from here on only retry: the server's
 	// claim_lightning_receive is idempotent and hands out fresh cosign
@@ -798,8 +928,10 @@ async fn claim_lightning_receive_htlcs(
 		MovementStatus::Successful,
 		MovementUpdate::new()
 			.effective_balance(effective_balance.to_signed()
-				.context("effective balance out of range").abort()?)
-			.produced_vtxos(&outputs),
+				.context("effective balance out of range").retry()?)
+			.produced_vtxos(&outputs)
+			.metadata([("payment_preimage".into(), serde_json::to_value(recv.payment_preimage)
+				.context("failed to encode Lightning settlement preimage").retry()?)]),
 	).await.context("failed to finish lightning receive movement").retry()?;
 
 	Ok(None)
@@ -833,7 +965,9 @@ async fn deliver_lightning_receive(
 		MovementStatus::Successful,
 		MovementUpdate::new()
 			.effective_balance(SignedAmount::ZERO)
-			.sent_to([MovementDestination::ark(destination.clone(), delivered)]),
+			.sent_to([MovementDestination::ark(destination.clone(), delivered)])
+			.metadata([("payment_preimage".into(), serde_json::to_value(recv.payment_preimage)
+				.context("failed to encode Lightning settlement preimage").retry()?)]),
 	).await.context("failed to finish lightning receive movement").retry()?;
 
 	Ok(())
@@ -883,6 +1017,15 @@ pub(crate) async fn is_htlc_claim_window_closed(
 	wallet: &Wallet,
 	htlcs: &Htlcs,
 ) -> anyhow::Result<bool> {
+	let (tip, safety) = htlc_claim_window(wallet, htlcs).await?;
+	// At the boundary the initial cooperation attempt can still succeed and
+	// the full exit budget remains if it fails. Retrying consumes that budget.
+	Ok(tip > safety)
+}
+
+async fn htlc_claim_window(wallet: &Wallet, htlcs: &Htlcs)
+	-> anyhow::Result<(BlockHeight, BlockHeight)>
+{
 	ensure!(!htlcs.vtxo_ids.is_empty(), "no HTLC vtxos on receive");
 
 	let config = wallet.config();
@@ -890,30 +1033,18 @@ pub(crate) async fn is_htlc_claim_window_closed(
 	// Bails if any id is missing, so every granted vtxo is checked.
 	let vtxos = wallet.inner.db.get_full_vtxos(&htlcs.vtxo_ids).await
 		.context("failed to hydrate htlc vtxos")?;
+	let mut safety = BlockHeight::MAX;
 	for vtxo in &vtxos {
-		let p = match vtxo.policy() {
-			VtxoPolicy::ServerHtlcRecv(p) => p,
+		let (expiry, delta) = match vtxo.policy() {
+			VtxoPolicy::ServerHtlcRecv(p) => (p.htlc_expiry, p.htlc_expiry_delta),
+			VtxoPolicy::ServerHtlcRecv_v0(p) => (p.htlc_expiry, p.htlc_expiry_delta),
 			other => bail!("HTLC receive vtxo has unexpected policy: {:?}", other),
 		};
-
-		let claim_by = htlc_recv_exit_blocks_needed(
-			vtxo.exit_delta(), p.htlc_expiry_delta, config,
-		).map(|blocks| tip + blocks)?;
-		if claim_by > p.htlc_expiry {
-			debug!("HTLC vtxo {} needs until height {} to claim, but the server \
-				can claim it from height {}", vtxo.id(), claim_by, p.htlc_expiry);
-			return Ok(true);
-		}
-
-		let tree_expiry_by = tip + htlc_recv_tree_blocks_needed(config);
-		if tree_expiry_by > vtxo.expiry_height() {
-			debug!("HTLC vtxo {} needs its backing tree until height {}, but it \
-				expires at height {}", vtxo.id(), tree_expiry_by, vtxo.expiry_height());
-			return Ok(true);
-		}
+		safety = safety.min(htlc_recv_exit_safety_height(
+			vtxo.expiry_height(), vtxo.exit_delta(), expiry, delta, config,
+		)?);
 	}
-
-	Ok(false)
+	Ok((tip, safety))
 }
 
 /// Whether an unpaid invoice has passed its bolt11 expiry plus a grace
@@ -986,6 +1117,30 @@ mod tests {
 
 			assert_eq!(requested.saturating_sub(needed), LIGHTNING_PREPARE_CLAIM_DELTA);
 		}
+	}
+
+	#[test]
+	fn cooperative_slack_preserves_the_invoice_available_at_the_server_cap() {
+		let config = Config::network_default(bitcoin::Network::Bitcoin);
+		let exit = BlockDelta::new(24);
+		let htlc = BlockDelta::new(12);
+		let minimum = requested_cltv_delta(exit, htlc, &config);
+		for available in 0..=3 {
+			let max = minimum + BlockDelta::new(available);
+			let (required, requested) = requested_receive_cltv_delta(exit, htlc, max, &config).unwrap();
+			let expected_slack = BlockDelta::new(available.min(2));
+			assert_eq!(required, minimum);
+			assert_eq!(requested, minimum + expected_slack);
+			let tip = BlockHeight::new(1000);
+			let expiry = htlc_recv_expiry(tip, requested);
+			let safety = htlc_recv_exit_safety_height(
+				BlockHeight::new(2000), exit, expiry, htlc, &config,
+			).unwrap();
+			assert_eq!(safety, tip + expected_slack);
+		}
+		assert!(requested_receive_cltv_delta(exit, htlc,
+			minimum.saturating_sub(BlockDelta::new(1)), &config,
+		).is_err());
 	}
 
 	#[test]

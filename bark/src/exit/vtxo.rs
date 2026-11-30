@@ -16,7 +16,7 @@ use ark::{Vtxo, VtxoId};
 use ark::vtxo::{Bare, Full};
 use bitcoin_ext::BlockHeight;
 
-use crate::exit::models::{ExitError, ExitState};
+use crate::exit::models::{ExitError, ExitState, ExitTxStatus};
 use crate::exit::progress::{ExitStateProgress, ProgressContext, ProgressStep};
 use crate::exit::transaction_manager::ExitTransactionManager;
 use crate::movement::MovementId;
@@ -105,6 +105,42 @@ impl ExitVtxo {
 	/// instance is not yet initialized, None will be returned.
 	pub fn txids(&self) -> Option<&Vec<Txid>> {
 		self.txids.as_ref()
+	}
+
+	/// Number of transactions in the full unilateral exit path, once initialized.
+	pub fn total_transaction_count(&self) -> Option<usize> {
+		self.txids.as_ref().map(Vec::len)
+	}
+
+	/// Number of unilateral exit transactions confirmed on-chain.
+	pub fn confirmed_transaction_count(&self) -> usize {
+		match &self.state {
+			ExitState::Processing(state) => state.transactions.iter()
+				.filter(|transaction| matches!(transaction.status, ExitTxStatus::Confirmed { .. }))
+				.count(),
+			ExitState::AwaitingDelta(_)
+			| ExitState::Claimable(_)
+			| ExitState::ClaimInProgress(_)
+			| ExitState::Claimed(_) => self.total_transaction_count().unwrap_or_default(),
+			ExitState::Start(_)
+			| ExitState::VtxoAlreadySpent(_)
+			| ExitState::VtxoSwept(_)
+			| ExitState::Canceled(_) => 0,
+		}
+	}
+
+	/// Transaction ID of the final claim spend, once a claim has been broadcast.
+	pub fn claim_txid(&self) -> Option<Txid> {
+		match &self.state {
+			ExitState::ClaimInProgress(state) => Some(state.claim_txid),
+			ExitState::Claimed(state) => Some(state.txid),
+			_ => None,
+		}
+	}
+
+	/// Whether the final claim transaction has confirmed on-chain.
+	pub fn claim_tx_confirmed(&self) -> bool {
+		matches!(self.state, ExitState::Claimed(_))
 	}
 
 	/// Returns the [MovementId] of the pending movement that records this exit, if any.

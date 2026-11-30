@@ -30,11 +30,11 @@ use server_rpc::protos::mailbox_server::MailboxMessage;
 
 use crate::{Wallet, WalletInner, SUBSCRIBE_REQUEST_TIMEOUT};
 use crate::actions::DriveMode;
-use crate::actions::lightning::pay::{ln_pay_action_id, LightningSend, Progress};
 use crate::movement::{MovementDestination, MovementStatus};
 use crate::movement::update::MovementUpdate;
 use crate::subsystem::{ArkoorMovement, Subsystem};
 use crate::utils::ReconnectBackoff;
+use crate::vtxo::VtxoState;
 
 /// Key for the lock that serializes the arkoor receive dedup within a wallet.
 ///
@@ -66,12 +66,6 @@ pub(crate) const MAILBOX_PROCESSING_LOCK_KEY: &str = "mailbox.processing";
 /// waiters acquire the lock and dedup as usual.
 pub(crate) const MAILBOX_PROCESSING_LOCK_TIMEOUT: std::time::Duration =
 	std::time::Duration::from_secs(30);
-
-/// How long the handler of a lightning send notification waits for a drive
-/// of the send to release the lock of the send. Other mailbox messages wait
-/// meanwhile, so keep it short.
-const LIGHTNING_SEND_LOCK_TIMEOUT: std::time::Duration =
-	std::time::Duration::from_secs(10);
 
 /// Whether a structurally-valid arkoor vtxo is safe to store as a spendable
 /// received payment.
@@ -225,7 +219,9 @@ impl Wallet {
 		loop {
 			let mut stream = {
 				let Some(wallet) = upgrade() else { return Ok(()) };
-				wallet.subscribe_mailbox_messages(since_checkpoint).await?
+				let Some(stream) = crate::daemon::read_until_shutdown(&shutdown,
+				wallet.subscribe_mailbox_messages(since_checkpoint)).await? else { return Ok(()) };
+			stream
 			};
 			trace!("Connected to mailbox stream with server");
 
@@ -414,11 +410,10 @@ impl Wallet {
 	) -> ControlFlow<()> {
 		use protos::mailbox_server::mailbox_message::Message;
 
-		// Each arm returns whether the checkpoint should advance. Arkoor
-		// and round participation return false on a transient processing
-		// error so the server redelivers and we retry, and arkoor also while
-		// a recovery from seed has yet to read the package; their handlers
-		// absorb invalid server data, since retrying can't fix that.
+		// Each arm returns whether the checkpoint should advance. Arkoor,
+		// round participation and send settlement return false when a
+		// transient processing error leaves evidence to be retained. An
+		// arkoor package also waits while a recovery has yet to read it.
 		// Every other arm advances regardless, either because the work is
 		// idempotent and re-done on every wallet sync, or because the
 		// message is informational/ignored.
@@ -436,15 +431,20 @@ impl Wallet {
 					}
 				}
 			}
-			Some(Message::RoundParticipationCompleted(msg)) => {
-				match self.handle_round_participation_completed(msg).await {
-					Ok(()) => true,
-					Err(e) => {
-						error!("Error handling round participation completed \
-							message: {:#}", e,
-						);
-						false
-					}
+			Some(Message::RoundParticipationCompleted(m)) => {
+				info!("Server informed that round participation is ready, unlock_hash:{:?}",
+					UnlockHash::from_slice(&m.unlock_hash).ok(),
+				);
+				// Preserve a retryable hint before advancing the shared cursor. A
+				// status RPC failure then cannot bury this submission's only key.
+				match UnlockHash::from_slice(&m.unlock_hash) {
+					Ok(hash) => match self.remember_refresh_notification(hash).await {
+						// Existing maintenance owns status/round progression. Do not
+						// hold later receipts behind recovery network requests here.
+						Ok(()) => true,
+						Err(e) => { error!("Error retaining refresh notification: {e:#}"); false },
+					},
+					Err(e) => { warn!("Invalid round notification unlock hash: {e}"); true },
 				}
 			},
 			Some(Message::IncomingLightningPayment(msg)) => {
@@ -458,10 +458,13 @@ impl Wallet {
 				true
 			}
 			Some(Message::LightningSendFinished(msg)) => {
-				if let Err(e) = self.handle_lightning_send_finished(msg).await {
-					error!("Error handling lightning send finished notification: {:#}", e);
+				match self.handle_lightning_send_finished(msg).await {
+					Ok(()) => true,
+					Err(e) => {
+						error!("Error retaining Lightning send settlement: {e:#}");
+						false
+					}
 				}
-				true
 			}
 			None => {
 				warn!("Received unknown mailbox message kind at checkpoint {}; bark may need to be upgraded",
@@ -541,13 +544,10 @@ impl Wallet {
 			warn!("Failed to register received arkoor vtxo transactions with server: {:#}", e);
 		}
 
-		// TODO: Make sure we don't effectively skip the entire package if the movement fails to
-		//       be recorded due to bark getting killed after this point.
 		let balance = new_vtxos
 			.iter()
 			.map(|vtxo| vtxo.amount()).sum::<Amount>()
 			.to_signed()?;
-		self.store_spendable_vtxos(&new_vtxos).await?;
 
 		// Build received_on destinations from received VTXOs, aggregated by address
 		let mut received_by_address = HashMap::<ark::Address, Amount>::new();
@@ -563,7 +563,10 @@ impl Wallet {
 			.map(|(addr, amount)| MovementDestination::ark(addr.clone(), *amount))
 			.collect();
 
-		let movement_id = self.inner.movements.new_finished_movement(
+		// Keep these local writes adjacent. They are separate commits, so a
+		// failed movement write can still leave a spendable VTXO without history.
+		self.store_vtxos(&new_vtxos, &VtxoState::Spendable).await?;
+		let movement = self.inner.movements.new_finished_movement(
 			Subsystem::ARKOOR,
 			ArkoorMovement::Receive.to_string(),
 			MovementStatus::Successful,
@@ -571,39 +574,17 @@ impl Wallet {
 				.produced_vtxos(&new_vtxos)
 				.intended_and_effective_balance(balance)
 				.received_on(received_on),
-		).await?;
+		).await;
 
+		// Preserve recovery reporting even when the movement write failed.
+		if let Err(e) = self.post_recovery_vtxo_ids(new_vtxos.iter().map(|v| v.id())).await {
+			error!("Failed to post recovery vtxo IDs to server: {:#}", e);
+		}
+
+		let movement_id = movement?;
 		info!("Received arkoor (movement {}) for {}", movement_id, balance);
 
 		Ok(true)
-	}
-
-	/// Handle a mailbox notice that a delegated round participation completed.
-	///
-	/// Only returns an error when the recovery failed on something transient,
-	/// so the caller can leave the checkpoint unadvanced and retry on
-	/// redelivery. Invalid message content is logged and dropped.
-	async fn handle_round_participation_completed(
-		&self,
-		msg: protos::mailbox_server::RoundParticipationCompleted,
-	) -> anyhow::Result<()> {
-		match UnlockHash::from_slice(&msg.unlock_hash) {
-			Ok(unlock_hash) => {
-				info!("Server informed that round participation is ready, \
-					unlock_hash: {}", unlock_hash,
-				);
-				self.recover_delegated_participation(unlock_hash).await.with_context(||
-					format!("error recovering delegated round participation {}", unlock_hash),
-				)?;
-			},
-			Err(e) => warn!("Received round participation completed message \
-				with invalid unlock hash: {}", e,
-			),
-		}
-		if let Err(e) = self.sync_pending_rounds().await {
-			error!("Error syncing pending rounds: {:#}", e);
-		}
-		Ok(())
 	}
 
 	/// Handle a lightning receive notification from the mailbox.
@@ -635,8 +616,10 @@ impl Wallet {
 		&self,
 		notif: protos::mailbox_server::LightningSendFinishedMessage,
 	) -> anyhow::Result<()> {
-		let payment_hash = PaymentHash::try_from(notif.payment_hash)
-			.context("invalid payment hash in lightning send finished notification")?;
+		let Ok(payment_hash) = PaymentHash::try_from(notif.payment_hash) else {
+			warn!("Invalid payment hash in Lightning send finished notification");
+			return Ok(());
+		};
 
 		let known_preimage = notif.preimage
 			.and_then(|bytes| Preimage::try_from(bytes).ok());
@@ -647,63 +630,18 @@ impl Wallet {
 			debug!("Lightning send finished notification (failed): payment_hash={}", payment_hash);
 		}
 
-		// Take the lock that every driver of the send takes, so that no drive
-		// holds a copy of a checkpoint we remove here. A drive that holds the
-		// lock now has often polled the server just before the payment
-		// finished and is about to park, so wait for it. If it keeps the lock
-		// longer, the periodic sync of the daemon drives the send later.
-		//
-		// Errors are logged but not propagated: we always advance the
-		// mailbox checkpoint to avoid re-processing the same
-		// notification on the next poll.
-		let action_id = ln_pay_action_id(payment_hash);
-		let checkpoint = match self.lock_action::<LightningSend>(&action_id, LIGHTNING_SEND_LOCK_TIMEOUT).await {
-			Ok(checkpoint) => checkpoint,
-			Err(e) => {
-				info!("Could not read lightning send {} under its lock, leaving it to the next sync: {:#}", payment_hash, e);
-				return Ok(());
-			},
-		};
-
-		let (progress, paid) = match (
-			checkpoint.get().map(|send| send.progress.clone()),
-			self.is_invoice_paid(payment_hash).await,
-		) {
-			(Some(progress), Ok(paid)) => (progress, paid),
-			(None, Ok(true)) => {
-				debug!("Lightning send {} already settled; ignoring notification", payment_hash);
-				return Ok(());
-			},
-			(None, Ok(false)) => {
-				warn!("Lightning send finished notification for unknown payment hash {}", payment_hash);
-				return Ok(());
-			},
-			(_, Err(e)) => {
-				error!("Failed to look up lightning send {}: {:#}", payment_hash, e);
-				return Ok(());
-			},
-		};
-
-		let result = match (progress, known_preimage) {
-			// A settlement stopped half-way. The drive finishes it from the
-			// stored preimage.
-			_ if paid => {
-				self.drive_checkpoint(checkpoint, DriveMode::UntilParkOrDone).await
-			},
-			(Progress::PaymentInitiated(htlcs), Some(preimage)) => {
-				self.settle_lightning_send_with_preimage(checkpoint, htlcs, preimage).await
-			},
-			(Progress::PaymentInitiated(_), None) => {
-				self.drive_checkpoint(checkpoint, DriveMode::UntilParkOrDone).await
-			},
-			_ => {
-				debug!("Lightning send finished notification for {} but checkpoint is not PaymentInitiated; ignoring", payment_hash);
-				Ok(())
-			},
-		};
-		match result {
-			Ok(()) => info!("Processed lightning send finished for {}", payment_hash),
-			Err(e) => error!("Failed to process lightning send finished for {}: {:#}", payment_hash, e),
+		if let Some(preimage) = known_preimage {
+			// Preserve valid settlement evidence if a cooperative drive currently
+			// holds the same action lock. The mailbox checkpoint retries this item.
+			if preimage.compute_payment_hash() == payment_hash {
+				self.settle_lightning_send_with_preimage(payment_hash, preimage).await?;
+			} else {
+				warn!("Ignoring mismatched Lightning preimage for {payment_hash}");
+			}
+		} else if let Err(error) = self.drive_lightning_send(
+			payment_hash, DriveMode::UntilParkOrDone, false,
+		).await {
+			warn!("Failed to process Lightning send completion for {payment_hash}: {error:#}");
 		}
 
 		Ok(())

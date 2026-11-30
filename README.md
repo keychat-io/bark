@@ -1,3 +1,36 @@
+# Keychat Bark fork
+
+The Wallet crates come from upstream `bark-0.9.0`, commit
+`c84367fecb63dc122125dcb685ab86475698124a`. Keychat builds with the native
+wallet features and leaves Nostr Wallet Connect disabled.
+
+Keychat retains SQLCipher (`raw:`/`pw:` keys, using the shared published
+SQLCipher bundle), confirmed payment quotes, durable movement/refresh
+recovery, input-scoped reservations, explicit scheduled-waiting proof, pre-forfeit
+exit handoff, seed recovery, and interruptible read-only resource shutdown.
+The embedding runtime disables daemon auto-refresh. Both manual and automatic
+approved refresh terms keep the Core invalidation/requote owner; upstream
+Redelegating checkpoints cannot bypass that approval or release their locks.
+
+The BDK 3.2 signer containers cover both Bip86 keychains. Keychat's CPFP funding
+estimate uses confirmed UTXOs, serial change recycling and the signed child fee
+for each parent. Presigning persists the change addresses the signed children
+use. Movement updates reload durable state under the existing per-movement lock
+so atomic scheduled checkpoints remain authoritative.
+Old optional Lightning revocation keys remain readable. Frozen actual patched
+0.7 SQLCipher/checkpoint fixtures live in `bark/tests/fixtures/bark-0.7.0`.
+
+Keychat retains its credential migration at schema 43. The Bark 0.9 VTXO index
+and view migration runs at schema 44. Keep a quiesced pre-upgrade backup for
+rollback. Remove a local patch only once its current contract has equivalent
+upstream behavior and direct regression coverage.
+
+The standalone workspace uses the same `bdk_chain` patch as Keychat to align
+on rusqlite 0.43. Cargo applies patches from the root workspace only, so
+embedders enabling `onchain-bdk` also need a compatible `bdk_chain` patch.
+
+---
+
 ![bark: Ark on bitcoin](assets/bark-header-white.jpg)
 
 <div align="center">
@@ -45,8 +78,6 @@ No Rust, no problem!
 
 **barkd** is an Ark wallet that runs as a daemon and exposes a REST API over HTTP. It's well suited for power users and great for automation—think web shops, Telegram/Discord bots, and similar use cases. The [barkd-clients repository](https://gitlab.com/ark-bitcoin/barkd-clients) provides clients in TypeScript and C#.
 
-barkd serves plaintext HTTP and binds loopback by default. A bearer token holding full wallet access travels in every request, so exposing the port beyond loopback requires a reverse proxy that terminates TLS: barkd has no TLS of its own, and the token is readable by anyone on the path. `--no-auth` removes the token requirement entirely, and refuses to start on a non-loopback bind; `--dangerously-allow-remote-no-auth` is the flag that does both, disabling auth on a bind address anyone can reach.
-
 **uniffi-bindings** are the better choice if you're building a native desktop or mobile application. The bindings are available in the [bark-ffi repository](https://gitlab.com/ark-bitcoin/bark-ffi) and power the published Bark SDK packages.
 
 ## Why Ark?
@@ -55,11 +86,11 @@ As bitcoin adoption grows, on-chain fees spike during busy periods, making every
 
 Ark offers a complementary scaling solution that simplifies bitcoin self-custody:
 
-🏃‍♂️ **Smooth onboarding**: No channels to open, no on-chain setup required-create a wallet and start transacting  
-🤌 **Simplified UX**: Send and receive without managing channels, liquidity, or routing  
-🌐 **Universal payments**: Send Ark, Lightning, and on-chain payments from a single off-chain balance  
-🔌 **Easier integration**: Client-server architecture reduces complexity compared to P2P protocols  
-💸 **Lower costs**: Instant payments at a fraction of on-chain fees  
+🏃‍♂️ **Smooth onboarding**: No channels to open, no on-chain setup required-create a wallet and start transacting
+🤌 **Simplified UX**: Send and receive without managing channels, liquidity, or routing
+🌐 **Universal payments**: Send Ark, Lightning, and on-chain payments from a single off-chain balance
+🔌 **Easier integration**: Client-server architecture reduces complexity compared to P2P protocols
+💸 **Lower costs**: Instant payments at a fraction of on-chain fees
 🔒 **Self-custodial**: Users maintain full control of their funds at all times
 
 Perfect for users who want self-custody without the hassle, and developers who want to build bitcoin apps without the complexity.

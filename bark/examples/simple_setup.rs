@@ -49,4 +49,3 @@ async fn example() -> anyhow::Result<()> {
 async fn main() {
 	example().await.unwrap();
 }
-

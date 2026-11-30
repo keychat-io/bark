@@ -86,7 +86,8 @@ pub struct LightningSend {
 
 	/// HTLC revocation key, pre-derived at start (like `htlc_key`) so the
 	/// failure step is idempotent.
-	pub revocation_key: PublicKey,
+	#[serde(default)]
+	pub revocation_key: Option<PublicKey>,
 
 	/// How long the server should keep trying to pay the invoice. `None`
 	/// leaves it to the server, and for checkpoints predating this field.
@@ -95,8 +96,46 @@ pub struct LightningSend {
 
 	// Mutable state:
 	pub progress: Progress,
-	/// Unless a developer allows it, we will not auto-exit the HTLCs if revocation fails.
+	/// Legacy per-payment opt-in for callers using Bark directly.
+	#[serde(default)]
 	pub allow_exit_of_htlcs: bool,
+	/// A later independent maintenance drive still could not revoke the HTLCs.
+	#[serde(default)]
+	pub revocation_confirmed: bool,
+	/// Cooperative revocation failures observed while already in the stuck phase.
+	#[serde(default)]
+	pub revocation_failures: u32,
+}
+
+#[cfg(test)]
+mod keychat_checkpoint_tests {
+	use super::*;
+
+	#[test]
+	fn pre_split_checkpoint_preserves_terms_and_one_change_output() {
+		// The 0.6.1 field shape has no change_pieces. This public BOLT11
+		// specification invoice and generator pubkey are test data, not a wallet.
+		let invoice = "lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh";
+		let legacy = serde_json::json!({
+			"invoice": invoice,
+			"original_payment_method": {"type": "invoice", "value": invoice},
+			"input_vtxo_ids": [], "payment_amount": 250000, "fee": 12,
+			"htlc_key": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", // gitleaks:allow -- public secp256k1 generator test vector
+			"htlc_expiry": 1000, "movement_id": null, "revocation_key": null,
+			"progress": "Start", "allow_exit_of_htlcs": false
+		});
+		let old: LightningSend = serde_json::from_value(legacy).unwrap();
+		assert_eq!(old.payment_amount, Amount::from_sat(250000));
+		assert_eq!(old.fee, Amount::from_sat(12));
+		assert_eq!(old.change_pieces, None);
+		assert_eq!(resolve_change_pieces(old.change_pieces.clone(), Amount::from_sat(2000)).unwrap(),
+			vec![Amount::from_sat(2000)]);
+		let mut upgraded = old.clone();
+		upgraded.change_pieces = Some(vec![Amount::from_sat(1000); 2]);
+		let reopened: LightningSend = serde_json::from_slice(&serde_json::to_vec(&upgraded).unwrap()).unwrap();
+		assert_eq!(reopened, upgraded);
+		assert_eq!(reopened.id(), old.id(), "upgrade must not create another payment identity");
+	}
 }
 
 impl LightningSend {
@@ -116,9 +155,7 @@ impl LightningSend {
 			.saturating_sub(wallet.config().vtxo_refresh_expiry_threshold))
 	}
 
-	/// Returns whether the lightning payment has failed to revoke HTLCs after a failed payment.
-	/// Previously these would be auto-exited when approaching expiry, instead developers can use
-	/// [`crate::Wallet::allow_lightning_send_to_exit`] to control this behaviour.
+	/// Whether failed revocation makes this payment a candidate for scoped recovery.
 	pub fn has_failed_revocation(&self) -> bool {
 		matches!(self.progress, Progress::RevocationStuck { .. })
 	}
@@ -134,6 +171,11 @@ impl WalletAction for LightningSend {
 	}
 
 	async fn advance(self, wallet: &Wallet) -> Result<Advance<Self>, AdvanceError> {
+		if let Progress::RevocationStuck { htlcs, .. } = &self.progress
+			&& wallet.lightning_recovery_handoff_exists(htlcs.movement_id).await.retry()?
+		{
+			return Ok(Advance::Park { state: self, wake_after: None, error: None });
+		}
 		let payment_hash = self.invoice.payment_hash();
 		if let Some(paid) = wallet.inner.db.get_paid_invoice(payment_hash).await.retry()? {
 			match &self.progress {
@@ -185,13 +227,13 @@ impl WalletAction for LightningSend {
 					},
 					PaymentStatus::Failed => {
 						info!("Lightning payment {} failed, preparing to revoke", self.invoice.payment_hash());
-						let revocation = Revocation { key: self.revocation_key };
+						let revocation = legacy_revocation(wallet, &self).await.retry()?;
 						Progress::RevocableHtlcs { htlcs: htlcs.clone(), revocation }
 					},
 					PaymentStatus::Pending => {
 						if self.is_htlc_near_expiry(wallet).await.retry()? {
 							info!("Lightning payment {} failed, preparing to revoke", self.invoice.payment_hash());
-							let revocation = Revocation { key: self.revocation_key };
+							let revocation = legacy_revocation(wallet, &self).await.retry()?;
 							Progress::RevocableHtlcs { htlcs: htlcs.clone(), revocation }
 						} else {
 							return Ok(Advance::Park {
@@ -203,9 +245,32 @@ impl WalletAction for LightningSend {
 					},
 				}
 			},
-			Progress::RevocableHtlcs { htlcs, revocation } |
-			Progress::RevocationStuck { htlcs, revocation } => {
+			Progress::RevocableHtlcs { htlcs, revocation } => {
 				revoke_lightning_send_htlcs(wallet, &self, htlcs, revocation).await?;
+				return Ok(Advance::Done);
+			},
+			Progress::RevocationStuck { htlcs, revocation } => {
+				if let Ok(PaymentStatus::Success(preimage)) =
+					check_lightning_send_payment_status(wallet, &self).await
+				{
+					settle_lightning_send_payment(wallet, &self, htlcs, preimage).await?;
+				} else if let Err(error) = revoke_lightning_send_htlcs(wallet, &self, htlcs, revocation).await {
+					let state = LightningSend {
+						revocation_failures: self.revocation_failures.saturating_add(1),
+						..self
+					};
+					return Ok(match error {
+						AdvanceError::Retry(error) if !state.allow_exit_of_htlcs => {
+							Advance::Retry { state, error }
+						},
+						AdvanceError::Retry(error) => Advance::Park {
+							state, wake_after: None, error: Some(error),
+						},
+						AdvanceError::Abort(error) => Advance::Park {
+							state, wake_after: None, error: Some(error),
+						},
+					});
+				}
 				return Ok(Advance::Done);
 			},
 		};
@@ -250,7 +315,7 @@ impl WalletAction for LightningSend {
 				if or_retry!(self, self.is_htlc_near_expiry(wallet).await) {
 					let htlcs = htlcs.clone();
 					info!("Lightning payment {} failed, preparing to revoke", self.invoice.payment_hash());
-					let revocation = Revocation { key: self.revocation_key };
+					let revocation = or_retry!(self, legacy_revocation(wallet, &self).await);
 					Advance::Next(LightningSend {
 						progress: Progress::RevocableHtlcs { htlcs, revocation },
 						..self
@@ -264,17 +329,11 @@ impl WalletAction for LightningSend {
 				let progress = Progress::RevocationStuck {
 					htlcs: htlcs.clone(), revocation: revocation.clone(),
 				};
-				Advance::Next(LightningSend { progress, ..self })
-			},
-			Progress::RevocationStuck { htlcs, .. } => {
-				if self.allow_exit_of_htlcs && or_retry!(self, self.is_htlc_near_expiry(wallet).await) {
-					or_retry!(self, exit_lightning_send_htlcs(wallet, &self, htlcs).await);
-					Advance::Done
-				} else {
-					// Just keep retrying...
-					Advance::Retry { state: self, error }
+				Advance::Park {
+					state: LightningSend { progress, ..self }, wake_after: None, error: Some(error),
 				}
 			},
+			Progress::RevocationStuck { .. } => Advance::Retry { state: self, error },
 		}
 	}
 
@@ -294,7 +353,7 @@ impl WalletAction for LightningSend {
 			Progress::HtlcReceived(htlcs) | Progress::PaymentInitiated(htlcs) => {
 				let htlcs = htlcs.clone();
 				info!("Lightning payment {} failed, preparing to revoke", self.invoice.payment_hash());
-				let revocation = Revocation { key: self.revocation_key };
+				let revocation = or_retry!(self, legacy_revocation(wallet, &self).await);
 				Advance::Next(LightningSend {
 					progress: Progress::RevocableHtlcs { htlcs, revocation },
 					..self
@@ -305,18 +364,12 @@ impl WalletAction for LightningSend {
 				let progress = Progress::RevocationStuck {
 					htlcs: htlcs.clone(), revocation: revocation.clone(),
 				};
-				Advance::Next(LightningSend { progress, ..self })
-			},
-			Progress::RevocationStuck { htlcs, .. } => {
-				if self.allow_exit_of_htlcs && or_retry!(self, self.is_htlc_near_expiry(wallet).await) {
-					or_retry!(self, exit_lightning_send_htlcs(wallet, &self, htlcs).await);
-					Advance::Failed(error.context("Server refused to revoke HTLCs, exiting"))
-				} else {
-					// Park instead of looping: re-driving immediately would just
-					// hit the same server rejection. Surface the original error
-					// so callers driving `UntilParkOrDone` see why we stopped.
-					Advance::Park { state: self, wake_after: None, error: Some(error) }
+				Advance::Park {
+					state: LightningSend { progress, ..self }, wake_after: None, error: Some(error),
 				}
+			},
+			Progress::RevocationStuck { .. } => {
+				Advance::Park { state: self, wake_after: None, error: Some(error) }
 			},
 		}
 	}
@@ -338,10 +391,8 @@ pub enum Progress {
 	PaymentInitiated(Htlcs),
 	/// Payment failed; HTLCs must be revoked back to a spendable vtxo.
 	RevocableHtlcs { htlcs: Htlcs, revocation: Revocation },
-	/// We've tried to revoke the HTLCs previously and failed, the user
-	/// should consider forcing an exit. This step will keep retrying
-	/// until automatic exit is permissible when the HTLCs are near expiry,
-	/// provided [Wallet::allow_lightning_send_to_exit] is called.
+	/// An independent maintenance drive can reconfirm failed revocation.
+	/// This phase also supports reviewed recovery of the exact HTLCs.
 	RevocationStuck { htlcs: Htlcs, revocation: Revocation },
 }
 
@@ -379,6 +430,7 @@ pub(crate) async fn start_lightning_send(
 	invoice: Invoice,
 	user_amount: Option<Amount>,
 	original_payment_method: PaymentMethod,
+	expected_quote: Option<&crate::FeeEstimate>,
 	retry_for: Option<Duration>,
 ) -> anyhow::Result<LightningSend> {
 	let (_, ark_info) = wallet.require_server().await?;
@@ -403,6 +455,15 @@ pub(crate) async fn start_lightning_send(
 		payment_amount,
 		|a, v| ark_info.fees.lightning_send.calculate(a, v).context("fee overflowed"),
 	).await.context("Could not find enough suitable VTXOs to cover lightning payment")?;
+	if let Some(expected) = expected_quote {
+		let current = crate::FeeEstimate::new(
+			payment_amount.checked_add(fee).context("Lightning fee overflow")?,
+			fee, payment_amount, inputs.iter().map(|v| v.id()).collect(),
+		);
+		if !expected.matches_confirmed_quote(&current) {
+			return Err(crate::lightning::LightningQuoteChanged.into());
+		}
+	}
 
 	let input_total = inputs.iter().map(|v| v.amount()).sum::<Amount>();
 	let change = input_total.checked_sub(payment_amount + fee)
@@ -425,9 +486,11 @@ pub(crate) async fn start_lightning_send(
 		htlc_key: change_keypair.public_key(),
 		htlc_expiry,
 		movement_id: None,
-		revocation_key: revocation_keypair.public_key(),
+		revocation_key: Some(revocation_keypair.public_key()),
 		retry_for,
 		allow_exit_of_htlcs: false,
+		revocation_confirmed: false,
+		revocation_failures: 0,
 		progress: Progress::Start,
 	})
 }
@@ -444,8 +507,16 @@ pub(crate) async fn store_new_lightning_send(
 	checkpoint: &mut GuardedCheckpoint<LightningSend>,
 	send: LightningSend,
 ) -> anyhow::Result<()> {
-	wallet.inner.db.unlink_movement_from_action(&send.id()).await?;
-	checkpoint.create(wallet, send).await
+	if let Some(previous) = wallet.lightning_recovery_owner_movement(
+		crate::LightningRecoveryDirection::Send, send.invoice.payment_hash(),
+	).await? {
+		anyhow::ensure!(
+			matches!(previous.status, MovementStatus::Failed | MovementStatus::Canceled)
+				&& !wallet.lightning_recovery_handoff_exists(previous.id).await?,
+			"Previous Lightning attempt still owns this payment",
+		);
+	}
+	checkpoint.create_retry(wallet, send).await
 }
 
 /// The movement of the send, created on first use.
@@ -639,7 +710,7 @@ async fn initiate_lightning_send_payment(
 /// Poll the server for payment status. Treats expired HTLCs as failed
 /// (server response of Pending plus tip past expiry collapses to Failed
 /// so the caller can revoke).
-async fn check_lightning_send_payment_status(
+pub(crate) async fn check_lightning_send_payment_status(
 	wallet: &Wallet,
 	send: &LightningSend,
 ) -> anyhow::Result<PaymentStatus> {
@@ -725,6 +796,16 @@ pub(crate) async fn settle_lightning_send_payment(
 	Ok(())
 }
 
+/// Preserve old checkpoints lacking a pre-derived revocation key. The executor
+/// checkpoints the resulting RevocableHtlcs state before the revocation RPC.
+async fn legacy_revocation(wallet: &Wallet, send: &LightningSend) -> anyhow::Result<Revocation> {
+	let key = match send.revocation_key {
+		Some(key) => key,
+		None => wallet.derive_store_next_keypair().await?.0.public_key(),
+	};
+	Ok(Revocation { key })
+}
+
 /// Cosign the revocation with the server, mark the HTLC vtxos spent
 /// and the revocation outputs spendable, and finish the movement as
 /// failed.
@@ -801,46 +882,6 @@ async fn revoke_lightning_send_htlcs(
 	Ok(())
 }
 
-/// Escalation: when revocation has failed and the HTLC vtxos are about
-/// to expire, mark them for unilateral exit and finish the movement
-/// as failed.
-pub(crate) async fn exit_lightning_send_htlcs(
-	wallet: &Wallet,
-	send: &LightningSend,
-	htlcs: &Htlcs,
-) -> Result<(), AdvanceError> {
-	let payment_hash = send.invoice.payment_hash();
-	warn!("HTLC VTXOs for payment {} are near expiry, marking to exit", payment_hash);
-
-	let vtxos = wallet.inner.db.get_wallet_vtxos(&htlcs.vtxo_ids).await
-		.context("failed to load htlc vtxos").retry()?
-		.into_iter().map(|v| v.vtxo).collect::<Vec<_>>();
-
-	wallet.inner.exit.start_exit_for_vtxos(&vtxos).await.retry()?;
-
-	let exited = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
-	let effective = match (send.total_amount().to_signed(), exited.to_signed()) {
-		(Ok(send), Ok(exited)) => exited - send,
-		_ => abort!("invalid send/revoked amounts"),
-	};
-	if effective != SignedAmount::ZERO {
-		warn!(
-			"Movement {} should have fee of zero, but got {}: total = {}, exited = {}",
-			htlcs.movement_id, effective, send.total_amount(), exited,
-		);
-	}
-	wallet.inner.movements.finish_movement_with_update(
-		htlcs.movement_id,
-		MovementStatus::Failed,
-		MovementUpdate::new()
-			.effective_balance(effective)
-			.fee(effective.unsigned_abs())
-			.exited_vtxos(&vtxos),
-	).await.retry()?;
-
-	Ok(())
-}
-
 #[cfg(all(test, feature = "sqlite"))]
 mod test {
 	use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
@@ -907,10 +948,12 @@ mod test {
 			htlc_key: key,
 			htlc_expiry: BlockHeight::new(1_000),
 			movement_id: None,
-			revocation_key: key,
+			revocation_key: Some(key),
 			retry_for: None,
 			progress: Progress::Start,
 			allow_exit_of_htlcs: false,
+			revocation_confirmed: false,
+			revocation_failures: 0,
 		};
 		let mut checkpoint = wallet.try_lock_action::<LightningSend>(&send.id()).await.unwrap().unwrap();
 		store_new_lightning_send(wallet, &mut checkpoint, send.clone()).await.unwrap();
@@ -949,7 +992,7 @@ mod test {
 	/// have a movement of their own.
 	#[tokio::test]
 	async fn successful_retry_of_a_failed_payment_has_its_own_movement() {
-		let (wallet, _conn) = Wallet::offline_for_test().await;
+		let (wallet, conn) = Wallet::offline_for_test().await;
 		let preimage = Preimage::random();
 		let invoice = invoice_for(preimage);
 
@@ -961,15 +1004,35 @@ mod test {
 		};
 		finish(&wallet, &first.id()).await;
 
+		let failed_movement = movement(&wallet, first_id).await;
+		conn.execute_batch("CREATE TRIGGER fail_retry_checkpoint
+			BEFORE INSERT ON bark_wallet_action_checkpoint
+			BEGIN SELECT RAISE(ABORT, 'fixture retry checkpoint failure'); END;").unwrap();
+		let retry = LightningSend { progress: Progress::Start, ..first.clone() };
+		let mut checkpoint = wallet.try_lock_action::<LightningSend>(&retry.id()).await.unwrap().unwrap();
+		assert!(store_new_lightning_send(&wallet, &mut checkpoint, retry).await.is_err());
+		assert!(checkpoint.get().is_none());
+		assert_eq!(wallet.inner.db.get_movement_id_by_action(&first.id()).await.unwrap(), Some(first_id));
+		assert_eq!(movement(&wallet, first_id).await, failed_movement);
+		drop(checkpoint);
+		conn.execute_batch("DROP TRIGGER fail_retry_checkpoint").unwrap();
+
 		// The retry gets HTLCs and the payment succeeds.
 		let second_input = vtxo(20_000);
 		let (second, second_id) = start_attempt(&wallet, &invoice, &second_input, Amount::from_sat(20)).await;
 		assert_ne!(second_id, first_id);
 		let htlc = vtxo(1_020);
 		let second = receive_htlc(&wallet, second, &htlc).await;
-		let Progress::PaymentInitiated(htlcs) = &second.progress else { unreachable!() };
-		settle_lightning_send_payment(&wallet, &second, htlcs, preimage).await.unwrap();
-		finish(&wallet, &second.id()).await;
+		// The preimage write committed just before a restart. Repeat settlement
+		// from the persisted checkpoint and verify that it keeps the same history.
+		wallet.inner.db.record_paid_invoice(invoice.payment_hash(), preimage).await.unwrap();
+		let checkpoint = wallet.try_lock_action::<LightningSend>(&second.id()).await.unwrap().unwrap();
+		let stored = checkpoint.get().unwrap().clone();
+		assert!(matches!(stored.clone().advance(&wallet).await.unwrap(), Advance::Done));
+		let settled = movement(&wallet, second_id).await;
+		assert!(matches!(stored.advance(&wallet).await.unwrap(), Advance::Done));
+		assert_eq!(movement(&wallet, second_id).await, settled);
+		checkpoint.finish(&wallet).await.unwrap();
 
 		let first = movement(&wallet, first_id).await;
 		assert_eq!(first.status, MovementStatus::Failed);

@@ -20,6 +20,24 @@ pub type FeeAmount = Amount;
 /// before we give up on the fee converging.
 const MAX_FEE_ITERATIONS: usize = 100;
 
+/// A selection failure with amounts retained for embedding applications.
+#[derive(Debug)]
+pub struct InsufficientFunds {
+    pub needed: Amount,
+    pub available: Amount,
+    pub max_inputs: Option<usize>,
+}
+impl fmt::Display for InsufficientFunds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(max) = self.max_inputs {
+            write!(f, "Insufficient money available. Needed {} but the best {} inputs only amount to {}", self.needed, max, self.available)
+        } else {
+            write!(f, "Insufficient money available. Needed {} but {} is available", self.needed, self.available)
+        }
+    }
+}
+impl std::error::Error for InsufficientFunds {}
+
 /// Parameters controlling which VTXOs may be selected as inputs for a payment.
 ///
 /// Builder pattern is used. By default there is no limit on the number of inputs and no
@@ -54,6 +72,13 @@ pub struct InputSelection<F = ()> {
 }
 
 impl<F> InputSelection<F> {
+    /// Snapshot the same eligible candidates used by ordinary input selection.
+    /// This does not apply an input-count limit; callers requiring all inputs
+    /// must reject such a limit explicitly.
+    pub fn eligible_inputs(&self, vtxos: Vec<WalletVtxo>) -> Vec<WalletVtxo> {
+        InputScanner::new(self, vtxos).candidates
+    }
+
 	/// Cap the total number of inputs that may be selected.
 	pub fn max_inputs(mut self, max_inputs: usize) -> Self {
 		self.max_inputs = Some(max_inputs);
@@ -264,14 +289,10 @@ impl InputScanner {
 	fn cover_amount(&mut self, amount: Amount) -> anyhow::Result<()> {
 		while self.total < amount {
 			let Some(vtxo) = self.candidates.get(self.cursor) else {
-				if self.candidates.len() > self.max_inputs {
-					bail!("Insufficient money available. Needed {} but the best {} inputs \
-						only amount to {}", amount, self.max_inputs, self.total,
-					);
-				}
-				bail!("Insufficient money available. Needed {} but {} is available",
-					amount, self.total,
-				);
+				return Err(InsufficientFunds {
+					needed: amount, available: self.total,
+					max_inputs: (self.candidates.len() > self.max_inputs).then_some(self.max_inputs),
+				}.into());
 			};
 
 			// We can safely add the input since we have room.
@@ -394,6 +415,19 @@ mod test {
 	fn amounts(vtxos: &[WalletVtxo]) -> Vec<u64> {
 		vtxos.iter().map(|v| v.amount().to_sat()).collect()
 	}
+
+    #[test]
+    fn maximum_snapshot_reuses_depth_expiry_and_explicit_exclusions() {
+        let eligible = dummy_wallet_vtxo(1_000, 200);
+        let mut deep = dummy_wallet_vtxo(2_000, 200);
+        deep.exit_depth = 4;
+        let expired = dummy_wallet_vtxo(3_000, 99);
+        let excluded = dummy_wallet_vtxo(4_000, 200);
+        let selection = InputSelection::new().max_exit_depth(4)
+            .expires_after(BlockHeight::new(100)).exclude(excluded.id());
+        let snapshot = selection.eligible_inputs(vec![excluded, expired, deep, eligible]);
+        assert_eq!(amounts(&snapshot), [1_000]);
+    }
 
 	#[test]
 	fn covers_soonest_expiring_first() {

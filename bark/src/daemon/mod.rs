@@ -29,6 +29,18 @@ pub struct DaemonHandle {
 	shutdown: CancellationToken,
 }
 
+/// Only for connection/heartbeat/subscription reads, never financial work.
+pub(crate) async fn read_until_shutdown<T>(
+    shutdown: &CancellationToken,
+    read: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<Option<T>> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Ok(None),
+        result = read => result.map(Some),
+    }
+}
+
 impl DaemonHandle {
 	/// Trigger the daemon process to stop
 	pub fn stop(&self) {
@@ -47,17 +59,29 @@ impl DaemonHandle {
 pub(crate) fn start_daemon(
 	wallet: &Wallet,
 ) -> DaemonHandle {
+	start(wallet, false)
+}
+
+pub(crate) fn start_offchain_notifications(wallet: &Wallet) -> DaemonHandle {
+	start(wallet, true)
+}
+
+fn start(wallet: &Wallet, offchain_only: bool) -> DaemonHandle {
 	let shutdown = CancellationToken::new();
 	let proc = DaemonProcess::new(shutdown.clone(), wallet);
 
 	#[cfg(not(feature = "wasm-web"))]
 	{
-		let jh = crate::utils::spawn(proc.run());
+		let jh = crate::utils::spawn(async move {
+			if offchain_only { proc.run_offchain_notifications().await } else { proc.run().await }
+		});
 		DaemonHandle { shutdown, jh }
 	}
 	#[cfg(feature = "wasm-web")]
 	{
-		crate::utils::spawn(proc.run());
+		crate::utils::spawn(async move {
+			if offchain_only { proc.run_offchain_notifications().await } else { proc.run().await }
+		});
 		DaemonHandle { shutdown }
 	}
 }
@@ -84,6 +108,26 @@ struct DaemonProcess {
 }
 
 impl DaemonProcess {
+	/// Keychat's common wallet owner schedules chain, action and exit work.
+	/// Reuse Bark's live mailbox/round subscriptions without another chain
+	/// watcher, Bitcoin writer or autonomous exit progression per server.
+	async fn run_offchain_notifications(mut self) {
+		self.manual_sync = true;
+		self.run_startup_tasks().await;
+		if self.shutdown.is_cancelled() { return; }
+		let proc = Arc::new(self);
+		let a = proc.clone();
+		let b = proc.clone();
+		#[cfg(not(target_arch = "wasm32"))]
+		let _ = futures::join!(
+			supervised("server-connection", move || { let p = a.clone(); async move { p.run_server_connection_check_process().await } }),
+			supervised("round-events", move || { let p = b.clone(); async move { p.run_round_events_process().await } }),
+			supervised("mailbox", move || { let p = proc.clone(); async move { p.run_mailbox_messages_process().await } }),
+		);
+		#[cfg(target_arch = "wasm32")]
+		let _ = futures::join!(a.run_server_connection_check_process(), b.run_round_events_process(), proc.run_mailbox_messages_process());
+	}
+
 	fn new(
 		shutdown: CancellationToken,
 		wallet: &Wallet,
@@ -150,17 +194,19 @@ impl DaemonProcess {
 	}
 
 	async fn handle_round_event(&self, wallet: &Wallet, event: &RoundEvent) -> anyhow::Result<()> {
-		// Do a refresh if you need to
-		match &event {
-			&RoundEvent::Attempt(attempt) => {
-				if attempt.attempt_seq == 0 {
-					if let Err(err) = wallet.join_round_for_maintenance_refresh(attempt).await {
-						warn!("Failed to join round for maintenance refresh: {:#}", err);
-					}
-				};
-			},
-			_ => {},
-		};
+		// Keychat owns cadence and confirmation; pending rounds still progress below.
+		if wallet.config().daemon_auto_refresh {
+			match &event {
+				&RoundEvent::Attempt(attempt) => {
+					if attempt.attempt_seq == 0 {
+						if let Err(err) = wallet.join_round_for_maintenance_refresh(attempt).await {
+							warn!("Failed to join round for maintenance refresh: {:#}", err);
+						}
+					};
+				},
+				_ => {},
+			};
+		}
 
 		wallet.progress_pending_rounds(Some(event)).await
 	}
@@ -179,7 +225,8 @@ impl DaemonProcess {
 		let mut events = {
 			let Some(wallet) = self.wallet() else { return Ok(()) };
 			trace!("Daemon subscribing to round event stream");
-			wallet.subscribe_round_events().await?
+			let Some(events) = read_until_shutdown(&self.shutdown, wallet.subscribe_round_events()).await? else { return Ok(()) };
+			events
 		};
 		trace!("Daemon connected to round event stream");
 
@@ -268,7 +315,7 @@ impl DaemonProcess {
 			}
 
 			let Some(wallet) = self.wallet() else { break };
-			let result = wallet.refresh_server().await;
+			let result = wallet.refresh_server_until_shutdown(&self.shutdown).await;
 			if let Err(ref e) = result {
 				warn!("Ark server reconnect failed: {:#}", e);
 			} else {
@@ -406,13 +453,14 @@ impl DaemonProcess {
 		// daemon tasks so they don't race the first connection check and
 		// skip their initial iteration with `connected = false` (which
 		// would delay mailbox subscription by `slow_interval`).
-		let result = wallet.refresh_server().await;
+		let result = wallet.refresh_server_until_shutdown(&self.shutdown).await;
 		if let Err(ref e) = result {
 			warn!("Ark server refresh failed: {:#}", e);
 		}
 		let connected = wallet.inner.server.initialized();
 		self.connected.store(connected, Ordering::Relaxed);
 
+		if self.shutdown.is_cancelled() { return; }
 		if !self.manual_sync {
 			wallet.sync().await;
 		}
@@ -425,6 +473,7 @@ impl DaemonProcess {
 		}
 
 		self.run_startup_tasks().await;
+		if self.shutdown.is_cancelled() { return; }
 		trace!("Daemon startup tasks complete, starting background processes");
 
 		if self.manual_sync {

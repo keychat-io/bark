@@ -492,11 +492,15 @@ pub struct SerdeRoundState<'a> {
 	#[serde(with = "ark::encode::serde::cow::vec")]
 	new_vtxos: Cow<'a, [Vtxo<Full>]>,
 	sent_forfeit_sigs: bool,
+	// Append fields: MessagePack persists structs as positional arrays.
+	#[serde(default)]
+	scheduled_waiting: bool,
 }
 
 impl<'a> From<&'a RoundState> for SerdeRoundState<'a> {
 	fn from(state: &'a RoundState) -> Self {
 		Self {
+			scheduled_waiting: state.scheduled_waiting,
 			done: state.done,
 			participation: (&state.participation).into(),
 			movement_id: state.movement_id,
@@ -510,6 +514,7 @@ impl<'a> From<&'a RoundState> for SerdeRoundState<'a> {
 impl<'a> From<SerdeRoundState<'a>> for RoundState {
 	fn from(state: SerdeRoundState<'a>) -> Self {
 		Self {
+			scheduled_waiting: state.scheduled_waiting,
 			done: state.done,
 			participation: state.participation.into(),
 			movement_id: state.movement_id,

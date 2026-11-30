@@ -552,9 +552,11 @@ where
 	/// a step. Calling this directly is for actions that end outside of a
 	/// step, like a cancel.
 	pub async fn finish(self, wallet: &Wallet) -> anyhow::Result<()> {
-		wallet.release_action_locks(&self.id).await?;
-		wallet.inner.db.remove_wallet_action_checkpoint(&self.id).await?;
-		Ok(())
+		self.finish_locked(wallet).await
+	}
+
+	async fn finish_locked(&self, wallet: &Wallet) -> anyhow::Result<()> {
+		wallet.stop_wallet_action(&self.id).await
 	}
 
 	/// Private to this module: only the executor stores the state a step
@@ -563,6 +565,20 @@ where
 		debug_assert_eq!(action.id(), self.id, "checkpoint saved under another action id");
 		wallet.inner.db.upsert_wallet_action_checkpoint(&self.id, &action.clone().into()).await?;
 		self.action = Some(action);
+		Ok(())
+	}
+}
+
+impl GuardedCheckpoint<LightningSend> {
+	/// Release the earlier movement's action lookup only when the new attempt
+	/// has a durable Start checkpoint under the same action guard.
+	pub(crate) async fn create_retry(&mut self, wallet: &Wallet, send: LightningSend)
+		-> anyhow::Result<()>
+	{
+		anyhow::ensure!(self.action.is_none(), "action {} already has a checkpoint", self.id);
+		debug_assert_eq!(send.id(), self.id);
+		wallet.inner.db.store_wallet_action_retry(&self.id, &send.clone().into()).await?;
+		self.action = Some(send);
 		Ok(())
 	}
 }
@@ -578,6 +594,12 @@ pub enum DriveMode {
 }
 
 impl Wallet {
+	/// Retire a checkpoint and release its VTXO locks while holding its action lock.
+	pub(crate) async fn stop_wallet_action(&self, id: &WalletActionId) -> anyhow::Result<()> {
+		self.release_action_locks(id).await?;
+		self.inner.db.remove_wallet_action_checkpoint(id).await
+	}
+
 	/// List the VTXOs currently locked by a specific wallet action.
 	///
 	/// Used by the executor to free reservations when an action fails
@@ -680,7 +702,19 @@ impl Wallet {
 	/// checkpoint, it has finished: nothing is driven.
 	pub(crate) async fn drive_checkpoint<A>(
 		&self,
-		checkpoint: GuardedCheckpoint<A>,
+		mut checkpoint: GuardedCheckpoint<A>,
+		mode: DriveMode,
+	) -> anyhow::Result<()>
+	where
+		A: WalletAction + Into<WalletActionCheckpoint> + Clone,
+	{
+		self.drive_checkpoint_retaining(&mut checkpoint, mode).await
+	}
+
+	/// Drive under an action lock the caller needs to retain for follow-up work.
+	pub(crate) async fn drive_checkpoint_retaining<A>(
+		&self,
+		checkpoint: &mut GuardedCheckpoint<A>,
 		mode: DriveMode,
 	) -> anyhow::Result<()>
 	where
@@ -746,7 +780,7 @@ impl Wallet {
 		self.run_step(action).await
 	}
 
-	async fn run_action_loop<A>(&self, mut checkpoint: GuardedCheckpoint<A>, mode: DriveMode)
+	async fn run_action_loop<A>(&self, checkpoint: &mut GuardedCheckpoint<A>, mode: DriveMode)
 		-> anyhow::Result<()>
 	where
 		A: WalletAction + Into<WalletActionCheckpoint> + Clone,
@@ -809,13 +843,13 @@ impl Wallet {
 					}
 				},
 				Advance::Done => {
-					if let Err(e) = checkpoint.finish(self).await {
+					if let Err(e) = checkpoint.finish_locked(self).await {
 						warn!("action {} done but couldn't cancel: {:#}", id, e);
 					}
 					return Ok(());
 				},
 				Advance::Failed(e) => {
-					if let Err(e) = checkpoint.finish(self).await {
+					if let Err(e) = checkpoint.finish_locked(self).await {
 						warn!("action {} failed but couldn't cancel: {:#}", id, e);
 					}
 					return Err(e);

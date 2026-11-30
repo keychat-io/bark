@@ -1,3 +1,22 @@
+# Keychat fork of upstream Bark 0.9.0 (tag bark-0.9.0):
+#   c84367fecb63dc122125dcb685ab86475698124a
+#
+# Why this patch exists:
+#   This workspace builds the Bark crates needed by keychat-wallet and
+#   patches the SQLite backend to use SQLCipher
+#   with Keychat's `raw:` / `pw:` db key format, matching the Cashu
+#   `patches/cdk-sqlite` pattern.
+#   Other retained application contracts: confirmed Offboard/LN quote checks,
+#   local network/server address validation and required delivery, disabled
+#   daemon auto-refresh, refresh reconciliation/recovery, and exit/history
+#   projection support. Tip invalidation is separate from chain fee freshness.
+#
+# When this patch can be removed:
+#   Once Bark exposes an upstream storage API that accepts a SQLCipher db key,
+#   rejects plaintext disk storage for Keychat use, and aligns with this
+#   workspace's SQLite stack without `links = "sqlite3"` conflicts.
+#   Application contract patches must also be covered upstream or moved behind
+#   an equivalent public API before removing this fork dependency.
 
 [workspace]
 members = [
@@ -5,19 +24,10 @@ members = [
   "lib",
   "bark",
   "bark-common",
-  "bark-runtime",
-  "bark-cli",
-  "bark-json",
   "bark-nwc",
-  "bark-rest",
-  "server",
-  "server-log",
+  "bark-runtime",
   "server-rpc",
-  "testing",
-  "cln-rpc",
-  "bark-rest-client",
   "bip321",
-  "wasm-testing"
 ]
 
 resolver = "2"
@@ -133,3 +143,7 @@ tracing-core = { version = "0.1.35" }
 tracing-opentelemetry = "0.31.0"
 tracing-subscriber = { version = "0.3.22", features = [ "std", "registry", "ansi", "fmt", "json", "env-filter" ] }
 tracing-attributes = "0.1.31"
+
+[patch.crates-io]
+# Keep standalone Bark tests on the shared rusqlite version.
+bdk_chain = { path = "patches/bdk-chain" }

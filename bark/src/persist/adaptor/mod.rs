@@ -443,6 +443,27 @@ impl<S: StorageAdaptor> StorageAdaptorWrapper<S> {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
+	async fn round_spend_snapshot(&self) -> anyhow::Result<crate::round::RoundSpendSnapshot> {
+		let lock = self.inner.read().await;
+		let vtxos = lock.query_sorted(Query::new_full_range(partition::VTXO)).await?
+			.into_iter().map(|r| {
+				let v = r.to_data::<SerdeVtxo>()?;
+				let state = v.current_state().context("vtxo has no state")?.clone();
+				Ok(wallet_vtxo_from_full(&v.vtxo, state, v.registered))
+			}).collect::<anyhow::Result<Vec<_>>>()?;
+		let rounds = lock.query_sorted(Query::new_full_range(partition::ROUND_STATE)).await?
+			.into_iter().map(|r| r.to_data::<SerdeRoundState>().map(Into::into))
+			.collect::<anyhow::Result<Vec<_>>>()?;
+		let movements = lock.query_sorted(Query::new_full_range(partition::MOVEMENT)).await?
+			.into_iter().map(|r| r.to_data::<Movement>())
+			.collect::<anyhow::Result<Vec<_>>>()?;
+		let exiting = lock.get_all(partition::EXIT_VTXO).await?.into_iter()
+			.map(|r| r.to_data::<StoredExit>()).collect::<anyhow::Result<Vec<_>>>()?
+			.into_iter().filter(|e| e.state.kind() != crate::exit::ExitStateKind::Canceled)
+			.map(|e| e.vtxo_id).collect();
+		Ok(crate::round::RoundSpendSnapshot { vtxos, rounds, movements, exiting })
+	}
+
 	async fn init_wallet(&self, properties: &WalletProperties) -> anyhow::Result<()> {
 		let record = Record::from_data(
 			partition::PROPERTIES,
@@ -937,7 +958,7 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 			}
 			let state = serde_vtxo.current_state()
 				.context("vtxo has no state")?;
-			if state.kind() != VtxoStateKind::Spent {
+			if state.kind() != VtxoStateKind::Spent && *state != VtxoState::EPOCH_RECOVERY_PENDING {
 				ids.push(serde_vtxo.vtxo.id());
 			}
 		}
@@ -1203,28 +1224,6 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 			None => Ok(None),
 		}
 	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::persist::adaptor::memory::MemoryStorageAdaptor;
-	use crate::persist::test_suite::bark_persister_tests;
-
-	#[test]
-	fn storage_query_builder() {
-		let query = Query::new_full_range(0).limit(10);
-
-		assert_eq!(query.partition, 0);
-		assert_eq!(query.limit, Some(10));
-		assert_eq!(query.range, ..);
-	}
-
-	async fn setup(_test: &str) -> ((), StorageAdaptorWrapper<MemoryStorageAdaptor>) {
-		((), StorageAdaptorWrapper::new(MemoryStorageAdaptor::new()))
-	}
-
-	bark_persister_tests!(setup);
 }
 
 /// This module provides comprehensive tests for all four methods of the
@@ -2153,4 +2152,3 @@ pub mod test_suite {
 		assert!(!has_deleted, "deleted record should not appear");
 	}
 }
-

@@ -452,9 +452,13 @@ mod balance;
 mod board;
 mod config;
 mod daemon;
+mod hark_lifecycle;
+mod cold_open;
+pub use cold_open::ColdReadStopped;
 mod fees;
 mod import;
 mod lightning;
+pub use lightning::LightningQuoteChanged;
 mod mailbox;
 mod notification;
 mod offboard;
@@ -474,12 +478,20 @@ pub use self::config::{
 };
 pub use self::daemon::{tip_watcher, DaemonHandle};
 pub use self::fees::FeeEstimate;
+pub use self::actions::offboard::OffboardQuoteChanged;
+pub use self::actions::board::{BoardExitAssessment, BoardExitCandidate, BoardExitTerms, BoardRegistrationFailure};
 pub use self::lightning::{Bolt11InvoiceBuilder, LightningSendOptions};
+pub use self::lightning::{
+	LightningRecovery, LightningRecoveryDirection, LightningRecoveryQuoteChanged, LightningRecoveryStatus,
+};
 pub use self::import::{ImportVtxoArgs, ImportVtxoError};
 pub use self::notification::{WalletNotification, NotificationStream};
 pub use self::board::{BoardBuilder, BoardFundingAddress};
 pub use self::offboard::OffboardResult;
-pub use self::recovery::{MAX_RECOVERY_ATTEMPTS, RecoveryReport, RecoveryReportEntry, RecoveryStatus};
+pub use self::recovery::{
+	EpochRecoveryProbe, MAX_RECOVERY_ATTEMPTS, RecoveryEndpoint, RecoveryKeyEvidence,
+	RecoveryReport, RecoveryReportEntry, RecoveryStatus,
+};
 pub use self::vtxo::WalletVtxo;
 
 use std::borrow::Cow;
@@ -493,9 +505,8 @@ use bip39::Mnemonic;
 use bitcoin::{Amount, FeeRate, Network, OutPoint};
 use bitcoin::bip32::{self, ChildNumber, Fingerprint};
 use bitcoin::secp256k1::{self, Keypair, PublicKey};
-use futures::stream::FuturesUnordered;
+use futures::StreamExt;
 use log::{debug, error, info, trace, warn};
-use tokio_stream::StreamExt;
 
 use ark::{ArkInfo, ProtocolEncoding, Vtxo, VtxoId, VtxoPolicy, VtxoRequest};
 use ark::attestations::VtxoStatusAttestation;
@@ -506,18 +517,16 @@ use ark::rounds::{RoundAttempt, RoundEvent};
 use ark::vtxo::{Full, PubkeyVtxoPolicy, VtxoRef, VTXO_DUST};
 use ark::vtxo::policy::signing::VtxoSigner;
 use bitcoin_ext::{BlockDelta, BlockHeight, TxStatus};
-use server_rpc::{
-	protos, ServerConnection, MAX_NB_REGISTER_VTXOS, MAX_NB_ROUND_PARTICIPATION_INPUTS,
-	MAX_NB_VTXO_IDS,
-};
+pub use server_rpc::{ServerConnection, MAX_NB_ROUND_PARTICIPATION_INPUTS};
+use server_rpc::{protos, MAX_NB_REGISTER_VTXOS, MAX_NB_VTXO_IDS};
 use server_rpc::protos::VtxoSpendState;
 use server_rpc::client::{ConnectError, CreateEndpointError};
 
 use crate::chain::{ChainSource, ChainSourceSpec};
 use crate::exit::{Exit, ExitError, PresignedExits, RemainingExitTransactions};
 use crate::lock_manager::LockManager;
-use crate::movement::{Movement, MovementId, PaymentMethod};
-use crate::movement::manager::MovementManager;
+use crate::movement::{Movement, MovementId, MovementStatus, PaymentMethod};
+use crate::movement::manager::{MovementGuard, MovementManager, OnDropStatus};
 use crate::notification::NotificationDispatch;
 use crate::onchain::{OnchainWalletTrait, Utxo};
 use crate::persist::BarkPersister;
@@ -525,7 +534,7 @@ use crate::persist::models::{RoundStateId, StoredRoundState, Unlocked};
 #[cfg(feature = "socks5-proxy")]
 use crate::proxy::proxy_for_url;
 use crate::round::{RoundParticipation, RoundSecretNonces, RoundStatus};
-use crate::subsystem::RoundMovement;
+use crate::subsystem::{RoundMovement, Subsystem};
 use crate::utils::rejected_vtxos_from_error;
 use crate::vtxo::{FilterVtxos, RefreshStrategy, VtxoFilter, VtxoStateKind, VtxoValidationError};
 use crate::vtxo::selection::{InputSelection, SelectedFeeInfos};
@@ -546,6 +555,43 @@ const MAILBOX_KEY_INDEX: u32 = 1;
 const RECOVERY_MAILBOX_KEY_INDEX: u32 = 2;
 const MISSING_SERVER_TRANSPORT_HELP: &str =
 	"This build of bark-wallet does not include an Ark server transport backend. Enable feature `bark-wallet/native` or `bark-wallet/wasm-web` to use server-backed wallet functionality.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshCandidateServerDisposition {
+	Spendable,
+	Spent,
+	RecoveryRequired,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("refresh VTXO {vtxo_id} has server state {server_state:?}; recovery is required")]
+pub struct RefreshVtxoRecoveryRequired {
+	pub vtxo_id: VtxoId,
+	pub server_state: protos::VtxoSpendState,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+	"refresh movement {movement_id} may have been submitted before its local round state was persisted; recovery is required"
+)]
+pub struct RefreshSubmissionRecoveryRequired {
+	pub movement_id: MovementId,
+}
+
+fn refresh_candidate_server_disposition(
+	state: protos::VtxoSpendState,
+) -> RefreshCandidateServerDisposition {
+	match state {
+		protos::VtxoSpendState::Spendable => RefreshCandidateServerDisposition::Spendable,
+		protos::VtxoSpendState::Spent => RefreshCandidateServerDisposition::Spent,
+		protos::VtxoSpendState::Unspecified
+		| protos::VtxoSpendState::Unclaimed
+		| protos::VtxoSpendState::Unregistered
+		| protos::VtxoSpendState::HtlcRecvUnclaimed => {
+			RefreshCandidateServerDisposition::RecoveryRequired
+		},
+	}
+}
 
 /// The timeout value to use for streaming subscribe requests to the Ark server
 const SUBSCRIBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -617,6 +663,26 @@ fn check_ark_info_safe(
 /// Recommends that the user perform an emergency exit to recover their
 /// funds on-chain, since a rotated server pubkey makes the original VTXO
 /// spend/exit conditions unreachable.
+#[derive(Debug, thiserror::Error)]
+#[error("Ark server identity changed (expected {expected}, got {got:?})")]
+pub struct ServerIdentityMismatch {
+	pub expected: PublicKey,
+	pub got: Option<PublicKey>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Server mailbox public key has changed.")]
+struct ServerMailboxIdentityMismatch;
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct UnsafeArkInfo(anyhow::Error);
+
+fn verify_server_identity(expected: PublicKey, got: Option<PublicKey>) -> anyhow::Result<()> {
+	if got != Some(expected) { return Err(ServerIdentityMismatch { expected, got }.into()); }
+	Ok(())
+}
+
 fn log_server_pubkey_changed_error(expected: PublicKey, got: PublicKey) {
 	error!(
 	    "
@@ -761,11 +827,14 @@ pub struct WalletSeed {
 impl WalletSeed {
 	/// Create a new [WalletSeed] from a given BIP-32 master seed
 	pub fn new_from_seed(network: Network, seed: &[u8; 64]) -> Self {
+		Self::new_from_xpriv(bip32::Xpriv::new_master(network, seed).expect("invalid seed"))
+	}
+
+	/// Derive Bark's existing purpose/VTXO keys directly below an embedding subtree.
+	/// The supplied extended key is never interpreted as a fresh BIP32 seed.
+	pub fn new_from_xpriv(root: bip32::Xpriv) -> Self {
 		let bark_path = [ChildNumber::from_hardened_idx(BARK_PURPOSE_INDEX).unwrap()];
-		let master = bip32::Xpriv::new_master(network, seed)
-			.expect("invalid seed")
-			.derive_priv(&SECP, &bark_path)
-			.expect("purpose is valid");
+		let master = root.derive_priv(&SECP, &bark_path).expect("purpose is valid");
 
 		let vtxo_path = [ChildNumber::from_hardened_idx(VTXO_KEYS_INDEX).unwrap()];
 		let vtxo = master.derive_priv(&SECP, &vtxo_path)
@@ -800,6 +869,17 @@ impl WalletSeed {
 
 /// Additional arguments for the [Wallet::open] function
 pub struct OpenWalletArgs {
+	/// Let the embedding wallet authorize board exits after reviewing their costs.
+	/// Disables Bark's built-in near-expiry salvage for legacy boards as well.
+	pub externally_managed_board_exits: bool,
+	/// Embedding funding owner checkpoint, invoked before recording a newly
+	/// observed on-chain exit.
+	pub before_recovered_exit: Option<Arc<dyn Fn(VtxoId) -> anyhow::Result<()> + Send + Sync>>,
+	/// An already network-validated chain owner supplied by the embedding wallet.
+	pub chain_source: Option<Arc<ChainSource>>,
+	/// Optional resource signal for cold-open reads. After new wallet creation,
+	/// the initial recovery obligation is completed before observing this stop.
+	pub cold_read_stop: Option<tokio::sync::watch::Receiver<bool>>,
 	/// Whether to run the background daemon
 	///
 	/// When disabled, you must manually call `Wallet::sync` to sync the wallet.
@@ -865,6 +945,10 @@ pub struct OpenWalletArgs {
 impl Default for OpenWalletArgs {
 	fn default() -> Self {
 	    Self {
+			externally_managed_board_exits: false,
+			chain_source: None,
+			cold_read_stop: None,
+			before_recovered_exit: None,
 			run_daemon: true,
 			onchain: None,
 			datadir: None,
@@ -879,6 +963,7 @@ impl Default for OpenWalletArgs {
 }
 
 struct WalletInner {
+	externally_managed_board_exits: bool,
 	/// The chain source the wallet is connected to
 	chain: Arc<ChainSource>,
 
@@ -924,9 +1009,11 @@ struct WalletInner {
 	/// When present, the wallet can perform onchain operations without the
 	/// caller having to supply a wallet on every call.
 	onchain: Option<Arc<tokio::sync::RwLock<dyn OnchainWalletTrait>>>,
+	before_recovered_exit: Option<Arc<dyn Fn(VtxoId) -> anyhow::Result<()> + Send + Sync>>,
 
 	/// A handle to the currently running daemon, if any.
 	daemon: parking_lot::Mutex<Option<DaemonHandle>>,
+	hark_lifecycle: Arc<hark_lifecycle::HarkLifecycle>,
 
 	/// The last chain tip at which we scanned spendable VTXOs for on-chain (force) exits.
 	/// The scan is skipped while the tip is unchanged, since a VTXO's on-chain status can
@@ -1046,6 +1133,17 @@ struct WalletInner {
 #[derive(Clone)]
 pub struct Wallet {
 	inner: Arc<WalletInner>,
+}
+
+/// Chain-facing outcome from a best-effort wallet sync.
+///
+/// Bark's public sync intentionally logs and continues after individual
+/// failures. Keychat needs the chain-side failure as a typed signal so it can
+/// keep cached wallet projections visible while reporting that the Esplora
+/// refresh failed.
+#[derive(Debug, Clone, Default)]
+pub struct SyncReport {
+	pub chain_error: Option<String>,
 }
 
 impl Wallet {
@@ -1302,6 +1400,14 @@ impl Wallet {
 		lock_manager: &dyn LockManager,
 		allow_unreachable_server: bool,
 	) -> anyhow::Result<()> {
+		Self::create_with_read_stop(network, seed, config, db, lock_manager, allow_unreachable_server, None).await
+	}
+
+	async fn create_with_read_stop(
+		network: Network, seed: &WalletSeed, config: &Config, db: &dyn BarkPersister,
+		lock_manager: &dyn LockManager, allow_unreachable_server: bool,
+		stop: Option<&tokio::sync::watch::Receiver<bool>>,
+	) -> anyhow::Result<()> {
 		trace!("Config: {:?}", config);
 
 		let wallet_fingerprint = seed.fingerprint();
@@ -1325,7 +1431,7 @@ impl Wallet {
 		// `allow_unreachable_server` is set, both drop to `(None, None)` so
 		// we can still produce an offline wallet and revisit the server on
 		// the next open.
-		let (server_pubkey, mailbox_pubkey) = match Self::connect_to_server(&config, network).await {
+		let (server_pubkey, mailbox_pubkey) = match cold_open::read(stop, Self::connect_to_server(&config, network)).await {
 			Ok(conn) => {
 				let ark_info = conn.ark_info().await;
 				match check_ark_info_safe(
@@ -1340,12 +1446,16 @@ impl Wallet {
 					Err(err) => return Err(err),
 				}
 			},
+			Err(err) if err.downcast_ref::<ColdReadStopped>().is_some() => return Err(err),
 			Err(_) if allow_unreachable_server => (None, None),
 			Err(err) => {
 				bail!("Failed to connect to provided server: {:#}", err);
 			},
 		};
 
+		if let Some(expected) = config.expected_server_pubkey {
+			verify_server_identity(expected, server_pubkey)?;
+		}
 		let properties = WalletProperties {
 			network,
 			fingerprint: wallet_fingerprint,
@@ -1407,8 +1517,8 @@ impl Wallet {
 		let properties = if let Some(p) = db.read_properties().await? {
 			p
 		} else if args.create_if_not_exists {
-			Self::create(
-				network, &seed, &config, &*db, &*lock_manager, args.create_without_server,
+			Self::create_with_read_stop(
+				network, &seed, &config, &*db, &*lock_manager, args.create_without_server, args.cold_read_stop.as_ref(),
 			).await.context("error creating new wallet")?;
 			created_now = true;
 			db.read_properties().await?
@@ -1418,6 +1528,9 @@ impl Wallet {
 				set options.create_if_not_exists to true");
 		};
 
+		if let Some(expected) = config.expected_server_pubkey {
+			verify_server_identity(expected, properties.server_pubkey)?;
+		}
 		if properties.fingerprint != fingerprint {
 			bail!("incorrect mnemonic")
 		}
@@ -1447,12 +1560,14 @@ impl Wallet {
 
 		#[cfg(feature = "socks5-proxy")]
 		let chain_proxy = proxy_for_url(&config.socks5_proxy, chain_source.url())?;
-		let chain_source_client = ChainSource::new(
+		// Once a new properties row is committed, keep its initial mailbox recovery
+		// obligation. An existing-wallet cold open has no such new obligation.
+		let read_stop = if created_now { None } else { args.cold_read_stop.as_ref() };
+		let chain = if let Some(chain) = args.chain_source { chain } else { Arc::new(cold_open::read(read_stop, ChainSource::new(
 			chain_source, properties.network, config.fallback_fee_rate,
 			#[cfg(feature = "socks5-proxy")] chain_proxy.as_deref(),
-		).await?;
-		let chain = Arc::new(chain_source_client);
-		chain.require_version().await
+		)).await?) };
+		cold_open::read(read_stop, chain.require_version()).await
 			.context("provided chain source doesn't meet version requirement")?;
 
 		let server = tokio::sync::OnceCell::new();
@@ -1464,8 +1579,11 @@ impl Wallet {
 		let onchain = args.onchain;
 		let ret = Wallet { inner: Arc::new(WalletInner {
 			config, db, lock_manager, seed, exit, movements, notifications, server, chain,
+			externally_managed_board_exits: args.externally_managed_board_exits,
+			before_recovered_exit: args.before_recovered_exit,
 			onchain,
 			daemon: parking_lot::Mutex::new(None),
+			hark_lifecycle: Arc::new(hark_lifecycle::HarkLifecycle::default()),
 			#[cfg(feature = "nwc")]
 			nwc: parking_lot::Mutex::new(None),
 			last_force_exit_scan_tip: tokio::sync::Mutex::new(None),
@@ -1503,6 +1621,10 @@ impl Wallet {
 			status
 		};
 
+		// All database writes and new-wallet recovery completed before this check.
+		if args.cold_read_stop.as_ref().is_some_and(|stop| *stop.borrow()) {
+			return Err(ColdReadStopped.into());
+		}
 		if args.run_daemon {
 			ret.start_daemon()
 				.context("failed to start daemon after opening wallet")?;
@@ -1547,6 +1669,9 @@ impl Wallet {
 			onchain: None,
 			daemon: parking_lot::Mutex::new(None),
 			finished_recovery: parking_lot::Mutex::new(None),
+			before_recovered_exit: None,
+			externally_managed_board_exits: false,
+			hark_lifecycle: Arc::new(hark_lifecycle::HarkLifecycle::default()),
 			last_force_exit_scan_tip: tokio::sync::Mutex::new(None),
 			round_secret_nonces: RoundSecretNonces::new(),
 			#[cfg(feature = "nwc")]
@@ -1623,19 +1748,34 @@ impl Wallet {
 			Self::connect_to_server(&self.inner.config, network).await
 				.context("You should be connected to Ark server to perform this action")
 		}).await?.clone();
+		let ark_info = self.verify_server_connection(&conn).await?;
+		Ok((conn, ark_info))
+	}
 
+	async fn verify_server_connection(&self, conn: &ServerConnection) -> anyhow::Result<ArkInfo> {
 		let ark_info = conn.ark_info().await;
 		check_ark_info_safe(
 			&ark_info,
 			self.inner.config.vtxo_exit_margin,
 			self.inner.config.vtxo_refresh_expiry_threshold,
-		)?;
+		).map_err(UnsafeArkInfo)?;
 		self.check_and_store_server_keys(&ark_info).await?;
-
-		Ok((conn, ark_info))
+		Ok(ark_info)
 	}
 
 	pub async fn refresh_server(&self) -> anyhow::Result<()> {
+		let ark_info = self.refresh_server_read().await?;
+		self.check_and_store_server_keys(&ark_info).await
+	}
+
+	pub(crate) async fn refresh_server_until_shutdown(&self, shutdown: &tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
+		let Some(ark_info) = crate::daemon::read_until_shutdown(shutdown, self.refresh_server_read()).await? else { return Ok(()) };
+		if shutdown.is_cancelled() { return Ok(()); }
+		// Key persistence is outside the interruptible RPC wait and finishes normally.
+		self.check_and_store_server_keys(&ark_info).await
+	}
+
+	async fn refresh_server_read(&self) -> anyhow::Result<ArkInfo> {
 		// If the cell is still cold, initialise it with a fresh connection.
 		// If it is already initialised, run a heartbeat against the existing
 		// one — `OnceCell` does not support replacing a stored value, but
@@ -1648,16 +1788,14 @@ impl Wallet {
 		}).await?;
 
 		srv.check_connection().await?;
-		let ark_info = srv.ark_info().await;
+		let ark_info = srv.refresh_ark_info().await?;
 		ark_info.fees.validate().context("invalid fee schedule")?;
 		check_ark_info_safe(
 			&ark_info,
 			self.inner.config.vtxo_exit_margin,
 			self.inner.config.vtxo_refresh_expiry_threshold,
 		)?;
-		self.check_and_store_server_keys(&ark_info).await?;
-
-		Ok(())
+		Ok(ark_info)
 	}
 
 	/// Returns the configured onchain wallet, if any.
@@ -1685,7 +1823,7 @@ impl Wallet {
 		if let Some(stored_pubkey) = properties.server_pubkey {
 			if stored_pubkey != ark_info.server_pubkey {
 				log_server_pubkey_changed_error(stored_pubkey, ark_info.server_pubkey);
-				bail!("Server public key has changed. You should exit all your VTXOs!");
+				return Err(ServerIdentityMismatch { expected: stored_pubkey, got: Some(ark_info.server_pubkey) }.into());
 			}
 		} else {
 			self.inner.db.set_server_pubkey(ark_info.server_pubkey).await?;
@@ -1695,7 +1833,7 @@ impl Wallet {
 		if let Some(stored_mailbox_pubkey) = properties.server_mailbox_pubkey {
 			if stored_mailbox_pubkey != ark_info.mailbox_pubkey {
 				log_server_mailbox_pubkey_changed_error(stored_mailbox_pubkey, ark_info.mailbox_pubkey);
-				bail!("Server mailbox public key has changed.");
+				return Err(ServerMailboxIdentityMismatch.into());
 			}
 		} else {
 			self.inner.db.set_server_mailbox_pubkey(ark_info.mailbox_pubkey).await?;
@@ -1740,7 +1878,11 @@ impl Wallet {
 		vtxo_id: VtxoId,
 		keypair: &Keypair,
 	) -> anyhow::Result<VtxoSpendState> {
-		let (mut srv, _) = self.require_server().await?;
+		let (srv, _) = self.require_server().await?;
+		self.fetch_vtxo_spend_state_using(vtxo_id, keypair, srv).await
+	}
+
+	pub(crate) async fn fetch_vtxo_spend_state_using(&self, vtxo_id: VtxoId, keypair: &Keypair, mut srv: ServerConnection) -> anyhow::Result<VtxoSpendState> {
 		let attestation = VtxoStatusAttestation::new(vtxo_id, keypair);
 		let resp = srv.client.get_vtxo_status(protos::GetVtxoStatusRequest {
 			vtxo_id: vtxo_id.to_bytes().to_vec(),
@@ -1766,13 +1908,24 @@ impl Wallet {
 		&self,
 		queries: &[(VtxoId, &Keypair)],
 	) -> anyhow::Result<(HashMap<VtxoId, VtxoSpendState>, HashSet<VtxoId>)> {
+		if queries.is_empty() {
+			return Ok((HashMap::new(), HashSet::new()));
+		}
+		let (srv, _) = self.require_server().await?;
+		self.fetch_vtxo_spend_states_using(queries, srv).await
+	}
+
+	pub(crate) async fn fetch_vtxo_spend_states_using(
+		&self,
+		queries: &[(VtxoId, &Keypair)],
+		mut srv: ServerConnection,
+	) -> anyhow::Result<(HashMap<VtxoId, VtxoSpendState>, HashSet<VtxoId>)> {
 		let mut ret = HashMap::with_capacity(queries.len());
 		let mut answered = HashSet::new();
 		if queries.is_empty() {
 			return Ok((ret, answered));
 		}
 
-		let (mut srv, _) = self.require_server().await?;
 		for chunk in queries.chunks(MAX_NB_VTXO_IDS) {
 			let req = protos::GetVtxosStatusByIdsRequest {
 				vtxos: chunk.iter().map(|(id, keypair)| protos::VtxoStatusQuery {
@@ -1782,12 +1935,31 @@ impl Wallet {
 			};
 			let resp = match srv.client.get_vtxos_status_by_ids(req).await {
 				Ok(resp) => resp.into_inner(),
+				Err(e) if e.code() == tonic::Code::Unimplemented => {
+					for &(id, keypair) in chunk {
+						match self.fetch_vtxo_spend_state_using(id, keypair, srv.clone()).await {
+							Ok(state) => {
+								ret.insert(id, state);
+								answered.insert(id);
+							},
+							Err(error) => {
+								let status = error.downcast_ref::<tonic::Status>();
+								if status.is_none_or(|s| s.code() == tonic::Code::NotFound) {
+									answered.insert(id);
+								}
+								warn!("Could not fetch recovery status for {id}: {error:#}");
+							},
+						}
+					}
+					continue;
+				},
 				Err(e) => {
 					warn!("Could not fetch the status of {} vtxos from server: {:#}", chunk.len(), e);
 					continue;
 				},
 			};
-			answered.extend(chunk.iter().map(|(id, _)| *id));
+			let wanted = chunk.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+			answered.extend(wanted.iter().copied());
 
 			// The caller decides what an unanswered id means and logs it.
 			for raw in &resp.missing_vtxo_ids {
@@ -1802,6 +1974,10 @@ impl Wallet {
 					warn!("Server returned a status for an undecodable vtxo id: {:?}", status.vtxo_id);
 					continue;
 				};
+				if !wanted.contains(&id) {
+					warn!("Server returned status for an unrequested VTXO {id}");
+					continue;
+				}
 				match VtxoSpendState::try_from(status.spend_state) {
 					Ok(state) => {
 						ret.insert(id, state);
@@ -1823,6 +1999,28 @@ impl Wallet {
 			.with_context(|| format!("Error when querying vtxo {} in database", vtxo_id))?
 			.with_context(|| format!("The VTXO with id {} cannot be found", vtxo_id))?;
 		Ok(vtxo)
+	}
+
+	/// Ask the Ark server for its authoritative spend state for a VTXO.
+	///
+	/// The attestation proves ownership without submitting a spend or joining a
+	/// round. Callers use this to reconcile stale local `Spendable` projections
+	/// before selecting funds for refresh or recovery.
+	pub(crate) async fn query_vtxo_server_spend_state(
+		&self,
+		vtxo_id: VtxoId,
+		keypair: &Keypair,
+	) -> anyhow::Result<protos::VtxoSpendState> {
+		let (mut srv, _) = self.require_server().await?;
+		let attestation = VtxoStatusAttestation::new(vtxo_id, keypair);
+		let resp = srv.client.get_vtxo_status(protos::GetVtxoStatusRequest {
+			vtxo_id: vtxo_id.to_bytes().to_vec(),
+			attestation: attestation.serialize(),
+		}).await.with_context(|| format!("error fetching status for vtxo {vtxo_id}"))?.into_inner();
+
+		protos::VtxoSpendState::try_from(resp.spend_state).map_err(|_| anyhow::anyhow!(
+			"server returned unknown spend state {} for vtxo {vtxo_id}", resp.spend_state,
+		))
 	}
 
 	/// Hydrate a VTXO into its full form, including the unilateral exit chain.
@@ -1859,6 +2057,89 @@ impl Wallet {
 	/// Fetches all wallet fund movements ordered from newest to oldest.
 	pub async fn history(&self) -> anyhow::Result<Vec<Movement>> {
 		Ok(self.inner.db.get_all_movements().await?)
+	}
+
+	/// Read a single persisted movement without loading or verifying unrelated history.
+	pub async fn history_movement(&self, id: MovementId) -> anyhow::Result<Movement> {
+		self.inner.db.get_movement_by_id(id).await
+	}
+
+	/// Original payment movements associated with the selected active exits.
+	pub async fn scoped_recovery_movement_ids(&self, ids: &[VtxoId])
+		-> anyhow::Result<Vec<MovementId>>
+	{
+		self.inner.db.get_scoped_recovery_movement_ids(ids).await
+	}
+
+	/// Stable identity of this local wallet database for maintenance recovery.
+	pub async fn maintenance_instance_id(&self) -> anyhow::Result<String> {
+		self.inner.db.maintenance_instance_id().await
+	}
+
+	/// Read the local database identity without creating it.
+	pub async fn existing_maintenance_instance_id(&self) -> anyhow::Result<Option<String>> {
+		self.inner.db.existing_maintenance_instance_id().await
+	}
+
+	/// Reconcile pending refresh movements with the persisted round states that
+	/// can actually finish them.
+	///
+	/// Remote submission happens before local round-state persistence. A pending
+	/// movement without a round state is therefore ambiguous: it may be a local
+	/// orphan, or it may already be accepted by the server. Never mark it failed
+	/// automatically because that would permit a duplicate refresh submission.
+	pub async fn reconcile_pending_refresh_movements(&self) -> anyhow::Result<bool> {
+		let _guard = self.refresh_recovery_lock().await?;
+		self.resume_refresh_exits_locked().await?;
+		self.recover_refresh_submissions_locked().await?;
+		let rounds = self.pending_round_states().await?;
+		let waiting = rounds.iter().filter(|s| s.state().is_scheduled_waiting()).filter_map(|s| s.state().movement_id()).collect::<HashSet<_>>();
+		let live_movement_ids = rounds.into_iter().filter_map(|s| s.state().movement_id()).collect::<HashSet<_>>();
+		let refresh_kind = RoundMovement::Refresh.to_string();
+		let refresh_movements = self.history().await?
+			.into_iter()
+			.filter(|movement| movement.subsystem.kind == refresh_kind)
+			.collect::<Vec<_>>();
+		let mut has_active_refresh = false;
+
+		for movement in refresh_movements {
+			if live_movement_ids.contains(&movement.id) {
+				has_active_refresh |= !waiting.contains(&movement.id);
+			} else if movement.status == MovementStatus::Pending {
+				if movement.metadata.get("refresh_submission_rejected").and_then(|v| v.as_bool()) == Some(true)
+					|| (movement.metadata.get("keychat_refresh_rpc_started").and_then(|v| v.as_bool()) == Some(false)
+						&& movement.metadata.get("keychat_refresh_safety_version").and_then(|v| v.as_u64()) == Some(1)
+						&& movement.metadata.get("keychat_refresh_forfeit_started").and_then(|v| v.as_bool()) == Some(false)
+						&& movement.metadata.get("keychat_refresh_exit_intent").and_then(|v| v.as_bool()) != Some(true)
+						&& !movement.metadata.contains_key("delegated_round_state")) {
+					self.unlock_vtxos(&movement.input_vtxos, Some(movement.id.into())).await?;
+					self.inner.movements.finish_movement(movement.id, MovementStatus::Failed).await?;
+					continue;
+				}
+				if let Some(value) = movement.metadata.get("delegated_round_state") {
+					let stored: crate::persist::models::SerdeRoundState = serde_json::from_value(value.clone())?;
+					let state: crate::round::RoundState = stored.into();
+					ensure!(state.movement_id() == Some(movement.id), "refresh checkpoint owner mismatch");
+					let checkpoint_inputs = state.participation.inputs.iter().map(|v| v.id()).collect::<HashSet<_>>();
+					ensure!(checkpoint_inputs == movement.input_vtxos.iter().copied().collect(),
+						"refresh checkpoint input scope mismatch");
+					self.inner.db.store_round_state(&state).await?;
+					has_active_refresh |= !state.is_scheduled_waiting();
+					continue;
+				}
+				return Err(RefreshSubmissionRecoveryRequired {
+					movement_id: movement.id,
+				}.into());
+			}
+		}
+
+		let snapshot = self.inner.db.round_spend_snapshot().await?;
+		for movement in &snapshot.movements {
+			if !snapshot.canceled_exit_inputs(movement)?.is_empty() {
+				return Err(RefreshSubmissionRecoveryRequired { movement_id: movement.id }.into());
+			}
+		}
+		Ok(has_active_refresh)
 	}
 
 	/// Applies an [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396) JSON Merge Patch to the
@@ -1918,7 +2199,31 @@ impl Wallet {
 
 	/// Returns all spendable vtxos
 	pub async fn spendable_vtxos(&self) -> anyhow::Result<Vec<WalletVtxo>> {
-		Ok(self.vtxos_with(&VtxoStateKind::Spendable).await?)
+		Ok(self.round_spendable_balance().await?.vtxos)
+	}
+
+	/// Reconcile locally spendable VTXOs against the Ark server before an
+	/// embedding application projects its balance.
+	///
+	/// The authenticated status request is read-only. Only an authoritative
+	/// `Spent` result changes local state; recovery-oriented server states remain
+	/// untouched so they can be handled by the dedicated recovery flow.
+	pub async fn reconcile_spendable_vtxo_server_states(&self) -> anyhow::Result<usize> {
+		let vtxos = self.spendable_vtxos().await?;
+		let states = self.query_wallet_vtxo_server_states(&vtxos).await?;
+		let recovery_required = states.iter().find_map(|&(vtxo_id, state)| {
+			(refresh_candidate_server_disposition(state)
+				== RefreshCandidateServerDisposition::RecoveryRequired)
+				.then_some((vtxo_id, state))
+		});
+		let spent_count = self.persist_server_spent_vtxos(&states).await?;
+		if let Some((vtxo_id, server_state)) = recovery_required {
+			return Err(RefreshVtxoRecoveryRequired {
+				vtxo_id,
+				server_state,
+			}.into());
+		}
+		Ok(spent_count)
 	}
 
 	/// Returns all spendable vtxos matching the provided predicate
@@ -2034,11 +2339,11 @@ impl Wallet {
 		&self,
 		attempt: &RoundAttempt,
 	) -> anyhow::Result<Option<RoundStateId>> {
-		self.maintenance_refresh_retry_loop(|part| async move {
+		self.maintenance_refresh_retry_loop(|part, movement_id| async move {
 			info!("Joining round {} for maintenance refresh ({} vtxos)",
 				attempt.round_seq, part.inputs.len());
-			Ok(Some(self.join_attempt_interactive(
-				part, attempt, Some(RoundMovement::Refresh),
+			Ok(Some(self.join_attempt_interactive_with_movement(
+				part, attempt, movement_id,
 			).await?.id()))
 		}).await.context("failed to join round for maintenance refresh")
 	}
@@ -2053,9 +2358,9 @@ impl Wallet {
 	pub async fn maybe_schedule_maintenance_refresh_delegated(
 		&self,
 	) -> anyhow::Result<Option<RoundStateId>> {
-		self.maintenance_refresh_retry_loop(|part| async move {
+		self.maintenance_refresh_retry_loop(|part, movement_id| async move {
 			info!("Scheduling delegated maintenance refresh ({} vtxos)", part.inputs.len());
-			Ok(Some(self.join_next_round_delegated(part, Some(RoundMovement::Refresh)).await?.id()))
+			Ok(Some(self.join_next_round_delegated_with_movement(part, movement_id).await?.id()))
 		}).await.context("failed to schedule delegated maintenance refresh")
 	}
 
@@ -2063,18 +2368,21 @@ impl Wallet {
 	///
 	/// Selects the VTXOs due for refresh (minus any the server has already rejected
 	/// as unusable), runs `attempt_refresh` for them, and if it fails naming unusable
-	/// inputs, drops those and retries — up to 10 times. Both submission modes
-	/// validate inputs synchronously, so a rejection surfaces here rather than
-	/// poisoning the batch forever; `attempt_refresh` is the only part that differs.
+	/// inputs, drops those and retries — up to 10 times. All attempts reuse one
+	/// movement whose inputs and fee are updated to the final accepted participation.
+	/// Both submission modes validate inputs synchronously, so a rejection surfaces
+	/// here rather than poisoning the batch forever; `attempt_refresh` is the only
+	/// part that differs.
 	async fn maintenance_refresh_retry_loop<F, Fut>(
 		&self,
 		attempt_refresh: F,
 	) -> anyhow::Result<Option<RoundStateId>>
 	where
-		F: Fn(RoundParticipation) -> Fut,
+		F: Fn(RoundParticipation, MovementId) -> Fut,
 		Fut: Future<Output = anyhow::Result<Option<RoundStateId>>>,
 	{
 		let mut excluded = HashSet::new();
+		let mut movement: Option<MovementGuard> = None;
 		for _ in 0..10 {
 			let vtxos = self.get_vtxos_to_refresh_with_excluded(excluded.iter().copied()).await?;
 			match (vtxos.is_empty(), excluded.is_empty()) {
@@ -2083,6 +2391,10 @@ impl Wallet {
 				// silently reporting success.
 				(true, false) => {
 					warn!("no VTXOs to refresh after exclusions: {:?}", excluded);
+					if let Some(movement) = movement.as_mut() {
+						movement.fail().await
+							.context("failed to mark rejected refresh movement as failed")?;
+					}
 					bail!("no VTXOs to refresh after excluding: {:?}", excluded);
 				},
 				// Nothing was due for refresh in the first place.
@@ -2092,23 +2404,72 @@ impl Wallet {
 			}
 			let part = match self.build_refresh_participation(vtxos).await? {
 				Some(participation) => participation,
-				None => return Ok(None),
+				None => {
+					if let Some(movement) = movement.as_mut() {
+						movement.fail().await.context("failed to mark refresh movement as failed")?;
+					}
+					return Ok(None);
+				},
 			};
+			let movement_update = part.to_movement_update()?
+				.replace_consumed_vtxos(&part.inputs);
+			if let Some(movement) = movement.as_ref() {
+				movement.apply_update(movement_update).await
+					.context("failed to update refresh movement for retry")?;
+			} else {
+				movement = Some(self.inner.movements.new_guarded_movement_with_update(
+					Subsystem::ROUND,
+					RoundMovement::Refresh.to_string(),
+					OnDropStatus::Failed,
+					movement_update,
+				).await?);
+			}
+			let movement_id = movement.as_ref().expect("refresh movement initialized").id();
 
-			match attempt_refresh(part).await {
-				Ok(state_id) => return Ok(state_id),
+			// Preserve the previous attempt's authoritative rejection until
+			// the submission owner enters its next send boundary. Delegated
+			// retries use it to distinguish a rejected request from an
+			// ambiguous already-started RPC.
+			// Keep cancellation ambiguous, including the delegated RPC window.
+			movement.as_mut().expect("refresh movement initialized").stop();
+			match attempt_refresh(part, movement_id).await {
+				Ok(state_id) => {
+					movement.as_mut().expect("refresh movement initialized").stop();
+					return Ok(state_id);
+				},
 				Err(e) => {
+					if e.downcast_ref::<RefreshSubmissionRecoveryRequired>().is_some() {
+						return Err(e);
+					}
 					let rejected = rejected_vtxos_from_error(&e).into_iter()
 						.filter(|id| !excluded.contains(id))
 						.collect::<Vec<_>>();
 					if rejected.is_empty() {
+						movement.as_mut().expect("refresh movement initialized")
+							.fail().await.context("failed to mark refresh movement as failed")?;
 						return Err(e);
 					}
+					if let Err(reconcile_error) = self.reconcile_rejected_refresh_vtxos(&rejected).await {
+						movement.as_mut().expect("refresh movement initialized")
+							.fail().await.context("failed to mark refresh movement as failed")?;
+						return Err(reconcile_error.context(format!(
+							"server rejected refresh inputs and their authoritative states could not be reconciled: {e:#}",
+						)));
+					}
 					warn!("Maintenance refresh rejected {} unusable input(s) ({:?}); \
-						retrying without them", rejected.len(), rejected);
+						reconciled them as spent and reselecting", rejected.len(), rejected);
+					// This attempt was authoritatively rejected and its locks released.
+					// Let the existing selection policy reconsider its healthy siblings;
+					// keep one movement identity across attempts and process restarts.
+					self.inner.movements.patch_metadata(movement_id, &serde_json::json!({
+						"refresh_submission_rejected": true,
+					})).await?;
 					excluded.extend(rejected);
 				},
 			}
+		}
+		if let Some(movement) = movement.as_mut() {
+			movement.fail().await.context("failed to mark refresh movement as failed")?;
 		}
 		bail!("Maintenance refresh failed after 10 retries");
 	}
@@ -2149,75 +2510,79 @@ impl Wallet {
 		Ok(None)
 	}
 
-	/// Sync offchain wallet and update onchain fees. This is a much more lightweight alternative
-	/// to [Wallet::maintenance] as it will not refresh VTXOs or sync the onchain wallet.
-	///
-	/// Notes:
-	/// - Exits are only synced if we detect onchain activity which has force-exited our VTXO.
+	/// Run Bark's public best-effort sync.
 	pub async fn sync(&self) {
-		self.inner.chain.invalidate_caches().await;
+		let _ = self.sync_report().await;
+	}
 
+	/// Run the public best-effort sync while exposing failures from the
+	/// Bitcoin-chain portion to embedding applications.
+	pub async fn sync_report(&self) -> SyncReport {
+		self.inner.chain.invalidate_caches().await;
+		self.sync_offchain().await;
+
+		let (fees, boards, offboards, exits) = futures::join!(
+			self.inner.chain.update_fee_rates(self.inner.config.fallback_fee_rate),
+			self.sync_pending_boards(),
+			self.sync_pending_offboards(),
+			self.sync_force_exited_vtxos(),
+		);
+		let mut chain_errors = Vec::new();
+		if let Err(error) = fees {
+			chain_errors.push(format!("fee rates: {error:#}"));
+		}
+		if let Err(error) = boards {
+			warn!("Error syncing pending boards: {error:#}");
+		}
+		if let Err(error) = offboards {
+			warn!("Error syncing pending offboards: {error:#}");
+		}
+		if let Err(error) = exits {
+			chain_errors.push(format!("on-chain-exited VTXOs: {error:#}"));
+		}
+		if let Err(error) = self.sync_pending_recovery().await {
+			warn!("Error resuming recovery from seed: {error:#}");
+		}
+		if let Err(error) = self.catchup_recovery_vtxos().await {
+			warn!("Failed to catch up recovery VTXOs with server: {error:#}");
+		}
+		for error in &chain_errors {
+			warn!("Error syncing {error}");
+		}
+		SyncReport {
+			chain_error: (!chain_errors.is_empty()).then(|| chain_errors.join("; ")),
+		}
+	}
+
+	/// Sync Ark-server/offchain state without contacting the Bitcoin chain
+	/// source. UI balance refreshes use this path.
+	pub async fn sync_offchain(&self) {
 		futures::join!(
 			async {
-				// NB: order matters here, if syncing call fails,
-				// we still want to update the fee rates
-				if let Err(e) = self.inner.chain.update_fee_rates(self.inner.config.fallback_fee_rate).await {
-					warn!("Error updating fee rates: {:#}", e);
-				}
-			},
-			async {
 				if let Err(e) = self.sync_mailbox().await {
-					warn!("Error in mailbox sync: {:#}", e);
+					warn!("Error in mailbox sync: {e:#}");
 				}
 			},
 			async {
 				if let Err(e) = self.sync_pending_rounds().await {
-					warn!("Error while trying to progress rounds awaiting confirmations: {:#}", e);
+					warn!("Error while trying to progress rounds awaiting confirmations: {e:#}");
 				}
 			},
 			async {
 				if let Err(e) = self.sync_pending_lightning_send_vtxos().await {
-					warn!("Error syncing pending lightning payments: {:#}", e);
+					warn!("Error syncing pending lightning payments: {e:#}");
 				}
 			},
 			async {
 				if let Err(e) = self.sync_pending_arkoor_sends().await {
-					warn!("Error syncing pending arkoor sends: {:#}", e);
+					warn!("Error syncing pending arkoor sends: {e:#}");
 				}
 			},
 			async {
 				if let Err(e) = self.try_claim_all_lightning_receives(false).await {
-					warn!("Error claiming pending lightning receives: {:#}", e);
+					warn!("Error claiming pending lightning receives: {e:#}");
 				}
 			},
-			async {
-				if let Err(e) = self.sync_pending_boards().await {
-					warn!("Error syncing pending boards: {:#}", e);
-				}
-			},
-			async {
-				if let Err(e) = self.sync_pending_offboards().await {
-					warn!("Error syncing pending offboards: {:#}", e);
-				}
-			},
-			async {
-				if let Err(e) = self.sync_pending_recovery().await {
-					warn!("Error resuming recovery from seed: {:#}", e);
-				}
-			},
-			async {
-				if let Err(e) = self.sync_force_exited_vtxos().await {
-					warn!("Error scanning for on-chain-exited VTXOs: {:#}", e);
-				}
-			},
-			async {
-				// Re-assert recovery state so vtxos whose mailbox post or
-				// registration failed at store time, or that predate the
-				// recovery mechanism, get caught up (non-critical).
-				if let Err(e) = self.catchup_recovery_vtxos().await {
-					warn!("Failed to catch up recovery VTXOs with server: {:#}", e);
-				}
-			}
 		);
 	}
 
@@ -2275,57 +2640,68 @@ impl Wallet {
 	/// may be disabled. The caller must also ensure that the wallet state is up to date before
 	/// calling this.
 	pub async fn sync_force_exited_vtxos(&self) -> anyhow::Result<()> {
-		// A VTXO's on-chain status can only change across blocks, so only scan when the tip moves.
 		let tip = self.inner.chain.tip().await?;
-		let mut lock = self.inner.last_force_exit_scan_tip.lock().await;
-		if *lock == Some(tip) {
+		let mut last_successful_tip = self.inner.last_force_exit_scan_tip.lock().await;
+		if *last_successful_tip == Some(tip) {
 			return Ok(());
 		}
 
-		// Skip VTXOs already being exited.
 		let exiting = self.exit_mgr().get_exit_vtxo_ids().await;
 		let vtxos = self.inner.db.get_vtxos_by_state(&[VtxoStateKind::Spendable]).await?
 			.into_iter()
-			.filter(|v| !exiting.contains(&v.vtxo.id()));
+			.filter(|v| !exiting.contains(&v.id()));
+		let mut checked = futures::stream::iter(vtxos).map(|vtxo| async move {
+			let status = self.chain().tx_status(vtxo.id().to_point().txid).await;
+			(vtxo, status)
+		}).buffer_unordered(8);
 
-		// Check each candidate's funding tx in parallel.
-		let mut checked = FuturesUnordered::new();
-		for wv in vtxos {
-			let chain = self.inner.chain.clone();
-			checked.push(async move {
-				let txid = wv.vtxo_id().to_point().txid;
-				let status = chain.tx_status(txid).await;
-				(wv, status)
-			});
-		}
-
-		let mut to_exit = Vec::new();
-		while let Some((vtxo, status)) = futures::StreamExt::next(&mut checked).await {
-			match status {
-				Ok(TxStatus::NotFound) => {},
-				Ok(_) => {
-					info!("VTXO {} was exited on-chain without us; routing it to a claimable exit",
-						vtxo.vtxo.id(),
-					);
-					to_exit.push(vtxo.vtxo);
+		let mut started = false;
+		let mut first_error = None;
+		while let Some((vtxo, status)) = checked.next().await {
+			let result = match status {
+				Ok(TxStatus::NotFound) => continue,
+				Ok(TxStatus::Mempool | TxStatus::Confirmed(_)) => {
+					self.track_force_exited_vtxo(&vtxo).await
+						.context("failed to record on-chain exit")
 				},
-				Err(e) => warn!("Could not check on-chain status of VTXO {}: {:#}",
-					vtxo.vtxo.id(), e,
-				),
+				Err(error) => Err(error).context("failed to check on-chain exit status"),
+			};
+			match result {
+				Ok(()) => {
+					info!("VTXO {} was exited on-chain; tracking it for a later claim", vtxo.id());
+					started = true;
+				},
+				Err(error) => {
+					let error = error.context(format!("VTXO {}", vtxo.id()));
+					warn!("Could not process detected exit: {error:#}");
+					first_error.get_or_insert(error);
+				},
 			}
 		}
 
-		if !to_exit.is_empty() {
-			self.exit_mgr().start_exit_for_vtxos(&to_exit).await
-				.context("failed to start exit for on-chain-exited VTXOs")?;
-
-			*lock = Some(tip);
-			self.sync_exits().await
-				.context("failed to sync exits after starting new ones")?;
-		} else {
-			*lock = Some(tip);
+		if started {
+			self.sync_exits().await.context("failed to sync detected exits")?;
 		}
+		if let Some(error) = first_error {
+			return Err(error);
+		}
+		*last_successful_tip = Some(tip);
+		Ok(())
+	}
 
+	async fn track_force_exited_vtxo(&self, vtxo: &WalletVtxo) -> anyhow::Result<()> {
+		self.checkpoint_recovered_exit(vtxo.id()).await?;
+		self.exit_mgr().start_exit_for_reviewed_vtxos(std::slice::from_ref(vtxo)).await
+	}
+
+	/// The embedding funding owner must persist the obligation before an exit
+	/// is started. A durable exit already carries the original reservation.
+	async fn checkpoint_recovered_exit(&self, id: VtxoId) -> anyhow::Result<()> {
+		if let Some(guard) = self.inner.before_recovered_exit.as_ref() {
+			if !self.exit_mgr().has_recorded_exit(&[id]).await? {
+				guard(id)?;
+			}
+		}
 		Ok(())
 	}
 
@@ -2500,13 +2876,19 @@ impl Wallet {
 		&self,
 		vtxos: impl IntoIterator<Item = V>,
 	) -> anyhow::Result<Option<StoredRoundState<Unlocked>>> {
+		self.refresh_vtxos_delegated_identified(vtxos, None).await
+	}
+
+	/// The same delegated refresh owner with a durable caller authorization ID.
+	pub async fn refresh_vtxos_delegated_identified<V: VtxoRef>(
+		&self, vtxos: impl IntoIterator<Item = V>, operation_id: Option<&str>,
+	) -> anyhow::Result<Option<StoredRoundState<Unlocked>>> {
 		let part = match self.build_refresh_participation(vtxos).await? {
 			Some(participation) => participation,
 			None => return Ok(None),
 		};
-
-		Ok(Some(self.join_delegated_round(
-			part, Some(RoundMovement::Refresh), None,
+		Ok(Some(self.join_delegated_round_identified(
+			part, Some(RoundMovement::Refresh), None, operation_id,
 		).await?))
 	}
 
@@ -2532,12 +2914,138 @@ impl Wallet {
 	/// This will find all VTXOs that meets must-refresh criteria. Then, if there are some VTXOs to
 	/// refresh, it will also add those that meet should-refresh criteria.
 	pub async fn get_vtxos_to_refresh(&self) -> anyhow::Result<Vec<WalletVtxo>> {
-		let vtxos = self.spendable_vtxos_with(&RefreshStrategy::should_refresh_if_must(
+		self.verified_refresh_candidates(false).await
+	}
+
+	/// Required inputs only: optional healthy inputs must not inflate fee authority.
+	pub async fn get_required_vtxos_to_refresh(&self) -> anyhow::Result<Vec<WalletVtxo>> {
+		self.verified_refresh_candidates(true).await
+	}
+
+	async fn verified_refresh_candidates(&self, required_only: bool) -> anyhow::Result<Vec<WalletVtxo>> {
+		loop {
+			let vtxos = if required_only {
+				self.spendable_vtxos_with(&RefreshStrategy::must_refresh(
+					self, self.inner.chain.tip().await?, self.inner.chain.fee_rates().await.fast,
+				)).await?
+			} else { self.local_vtxos_to_refresh().await? };
+			if vtxos.is_empty() {
+				return Ok(vtxos);
+			}
+
+			// A locally spendable VTXO can already be spent server-side. Persist
+			// that authoritative state, then rerun the whole must/should policy.
+			// Reselecting is essential: if the stale VTXO was the only `must`,
+			// healthy `should` siblings must not be refreshed on their own.
+			if !self.reconcile_refresh_candidate_server_states(&vtxos).await? {
+				return Ok(vtxos);
+			}
+		}
+	}
+
+	async fn local_vtxos_to_refresh(&self) -> anyhow::Result<Vec<WalletVtxo>> {
+		self.spendable_vtxos_with(&RefreshStrategy::should_refresh_if_must(
 			self,
 			self.inner.chain.tip().await?,
 			self.inner.chain.fee_rates().await.fast,
-		)).await?;
-		Ok(vtxos)
+		)).await
+	}
+
+	/// Returns `true` when at least one stale local candidate was transitioned
+	/// to `Spent`, telling the caller to rerun candidate selection.
+	pub async fn reconcile_refresh_candidate_server_states(
+		&self,
+		vtxos: &[WalletVtxo],
+	) -> anyhow::Result<bool> {
+		let states = self.query_wallet_vtxo_server_states(vtxos).await?;
+		let mut unusable = None;
+		for &(vtxo_id, state) in &states {
+			match refresh_candidate_server_disposition(state) {
+				RefreshCandidateServerDisposition::Spendable => {},
+				RefreshCandidateServerDisposition::Spent => {},
+				RefreshCandidateServerDisposition::RecoveryRequired => {
+					unusable.get_or_insert((vtxo_id, state));
+				},
+			};
+		}
+
+		let spent_count = self.persist_server_spent_vtxos(&states).await?;
+
+		if let Some((vtxo_id, server_state)) = unusable {
+			return Err(RefreshVtxoRecoveryRequired {
+				vtxo_id,
+				server_state,
+			}.into());
+		}
+
+		Ok(spent_count != 0)
+	}
+
+	async fn query_wallet_vtxo_server_states(
+		&self,
+		vtxos: &[WalletVtxo],
+	) -> anyhow::Result<Vec<(VtxoId, protos::VtxoSpendState)>> {
+		let mut states = Vec::with_capacity(vtxos.len());
+		for vtxo in vtxos {
+			let vtxo_id = vtxo.id();
+			let keypair = self.get_vtxo_key(vtxo).await
+				.with_context(|| format!("failed to load owner key for vtxo {vtxo_id}"))?;
+			let state = self.query_vtxo_server_spend_state(vtxo_id, &keypair).await?;
+			states.push((vtxo_id, state));
+		}
+		Ok(states)
+	}
+
+	async fn persist_server_spent_vtxos(
+		&self,
+		states: &[(VtxoId, protos::VtxoSpendState)],
+	) -> anyhow::Result<usize> {
+		let spent = states.iter()
+			.filter_map(|&(vtxo_id, state)| {
+				(refresh_candidate_server_disposition(state)
+					== RefreshCandidateServerDisposition::Spent).then_some(vtxo_id)
+			})
+			.collect::<Vec<_>>();
+		if spent.is_empty() {
+			return Ok(0);
+		}
+
+		self.mark_vtxos_as_spent(spent.iter().copied()).await
+			.context("failed to persist server-spent VTXOs")?;
+		warn!("Reconciled {} locally spendable VTXO(s) as server-spent: {:?}",
+			spent.len(), spent,
+		);
+		Ok(spent.len())
+	}
+
+	/// A synchronous submission rejection names the unusable VTXOs. Only an
+	/// authoritative `Spent` response permits retry; every other response aborts
+	/// so the retry cannot degrade into refreshing healthy siblings alone.
+	async fn reconcile_rejected_refresh_vtxos(
+		&self,
+		vtxo_ids: &[VtxoId],
+	) -> anyhow::Result<()> {
+		let mut vtxos = Vec::with_capacity(vtxo_ids.len());
+		for &vtxo_id in vtxo_ids {
+			vtxos.push(self.get_vtxo_by_id(vtxo_id).await?);
+		}
+		let states = self.query_wallet_vtxo_server_states(&vtxos).await?;
+		for &(vtxo_id, state) in &states {
+			match refresh_candidate_server_disposition(state) {
+				RefreshCandidateServerDisposition::Spent => {},
+				RefreshCandidateServerDisposition::RecoveryRequired => {
+					return Err(RefreshVtxoRecoveryRequired {
+						vtxo_id,
+						server_state: state,
+					}.into());
+				},
+				RefreshCandidateServerDisposition::Spendable => {
+					bail!("rejected refresh vtxo {vtxo_id} remains server-spendable");
+				},
+			}
+		}
+
+		self.persist_server_spent_vtxos(&states).await.map(|_| ())
 	}
 
 	/// Similar to [Wallet::get_vtxos_to_refresh] but it allows VTXOs to be excluded from the
@@ -2639,6 +3147,17 @@ impl Wallet {
 		Ok(())
 	}
 
+	/// Live server notifications only. The embedding owner must schedule
+	/// pending actions, chain sync and exits; stop_daemon_wait drains these
+	/// subscriptions using the same existing graceful shutdown contract.
+	pub fn start_offchain_notifications(&self) {
+		let mut workers = self.inner.daemon.lock();
+		if workers.is_none() { *workers = Some(crate::daemon::start_offchain_notifications(self)); }
+	}
+
+	/// Freeze the resource generation without dropping the round state machine.
+	pub fn interrupt_hark_forfeit_wait(&self) { self.inner.hark_lifecycle.stop(); }
+
 	/// Register Nostr Wallet Connect, serving the connections in `connections`
 	/// on the relays stored with them.
 	///
@@ -2700,7 +3219,7 @@ impl Wallet {
 		if let Some(handle) = handle {
 			handle.stop_wait().await?;
 		}
-		Ok(())
+		self.inner.hark_lifecycle.close_result()
 	}
 
 	/// Posts the IDs of all non-spent (spendable, locked and exited) VTXOs
@@ -2854,16 +3373,75 @@ impl std::ops::Drop for WalletInner {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn detected_exit_requires_the_embedding_funding_checkpoint() {
+		use std::sync::Arc;
+		use ark::test_util::VTXO_VECTORS;
+		use crate::vtxo::VtxoState;
+
+		let (mut wallet, _conn) = super::Wallet::offline_for_test().await;
+		let vtxo = &VTXO_VECTORS.board_vtxo;
+		let id = vtxo.id();
+		wallet.store_vtxos([vtxo], &VtxoState::Spendable).await.unwrap();
+		Arc::get_mut(&mut wallet.inner).unwrap().before_recovered_exit = Some(Arc::new(move |observed| {
+			assert_eq!(observed, id);
+			anyhow::bail!("funding checkpoint rejected")
+		}));
+
+		let input = wallet.get_vtxo_by_id(id).await.unwrap();
+		let error = wallet.track_force_exited_vtxo(&input).await.unwrap_err();
+		assert_eq!(error.to_string(), "funding checkpoint rejected");
+		assert!(!wallet.exit_mgr().has_recorded_exit(&[id]).await.unwrap());
+		assert_eq!(wallet.get_vtxo_by_id(id).await.unwrap().state, VtxoState::Spendable);
+		assert!(wallet.inner.db.get_all_movements().await.unwrap().is_empty());
+	}
+
+	#[test]
+	fn embedding_address_epoch_wallet_seed_vectors() {
+		use super::*;
+		use std::str::FromStr;
+		let mnemonic = Mnemonic::from_str("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+		let seed = mnemonic.to_seed("");
+		let root = bip32::Xpriv::new_master(Network::Bitcoin, &seed).unwrap();
+		let path = [4280907u32,0,1437879681,0].map(|i| ChildNumber::from_hardened_idx(i).unwrap());
+		let child = root.derive_priv(&SECP, &path).unwrap();
+		let bark = WalletSeed::new_from_xpriv(child);
+		assert_eq!(bark.derive_vtxo_keypair(0).public_key().to_string(), "02b7284dd20e20834334dff291bc88e1e1dc3a609cdd11d87983ce34b9c1bb57f5");
+		assert_eq!(bark.to_mailbox_keypair().public_key().to_string(), "02160fc0f3e50361702315897c3368df93f4cdaccdef91993c6f323dc3af3c745d");
+		let expected = child.derive_priv(&SECP, &[ChildNumber::from_hardened_idx(350).unwrap(), ChildNumber::from_hardened_idx(0).unwrap()]).unwrap();
+		assert_eq!(bip32::Xpub::from_priv(&SECP, &bark.vtxo), bip32::Xpub::from_priv(&SECP, &expected));
+		let old = WalletSeed::new_from_seed(Network::Bitcoin, &seed);
+		let delegated = WalletSeed::new_from_xpriv(root);
+		assert_eq!(old.fingerprint(), delegated.fingerprint());
+		assert_eq!(old.derive_vtxo_keypair(0), delegated.derive_vtxo_keypair(0));
+	}
+
 	use bitcoin::{Amount, FeeRate, Network};
 	use bitcoin::secp256k1::PublicKey;
+
+	#[test]
+	fn expected_server_identity_rejects_changed_or_missing_key_with_typed_error() {
+		let expected: PublicKey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".parse().unwrap();
+		let other: PublicKey = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5".parse().unwrap();
+		assert!(super::verify_server_identity(expected, Some(expected)).is_ok());
+		for got in [None, Some(other)] {
+			let error = super::verify_server_identity(expected, got).unwrap_err();
+			let typed = error.downcast_ref::<super::ServerIdentityMismatch>().unwrap();
+			assert_eq!(typed.expected, expected);
+			assert_eq!(typed.got, got);
+		}
+	}
 
 	use ark::ArkInfo;
 	use bitcoin_ext::BlockDelta;
 	use server_rpc::client::CreateEndpointError;
+	use server_rpc::protos::VtxoSpendState;
 
 	use super::{
-		check_ark_info_safe, wrap_server_connect_error,
-		MAX_NB_ROUND_NONCES, MIN_MAINNET_VTXO_EXIT_DELTA, MISSING_SERVER_TRANSPORT_HELP,
+		check_ark_info_safe, refresh_candidate_server_disposition, wrap_server_connect_error,
+		RefreshCandidateServerDisposition, MAX_NB_ROUND_NONCES, MIN_MAINNET_VTXO_EXIT_DELTA,
+		MISSING_SERVER_TRANSPORT_HELP,
 	};
 
 	#[test]
@@ -2871,6 +3449,29 @@ mod tests {
 		let err = wrap_server_connect_error(CreateEndpointError::NoTransportBackend.into());
 		assert!(err.to_string().contains(MISSING_SERVER_TRANSPORT_HELP));
 		assert!(err.to_string().contains("feature `bark-wallet/native` or `bark-wallet/wasm-web`"));
+	}
+
+	#[test]
+	fn refresh_candidate_server_state_policy_is_exhaustive() {
+		assert_eq!(
+			refresh_candidate_server_disposition(VtxoSpendState::Spendable),
+			RefreshCandidateServerDisposition::Spendable,
+		);
+		assert_eq!(
+			refresh_candidate_server_disposition(VtxoSpendState::Spent),
+			RefreshCandidateServerDisposition::Spent,
+		);
+		for state in [
+			VtxoSpendState::Unspecified,
+			VtxoSpendState::Unclaimed,
+			VtxoSpendState::Unregistered,
+			VtxoSpendState::HtlcRecvUnclaimed,
+		] {
+			assert_eq!(
+				refresh_candidate_server_disposition(state),
+				RefreshCandidateServerDisposition::RecoveryRequired,
+			);
+		}
 	}
 
 	fn ark_info_with_lifetime(vtxo_lifetime: u16, required_board_confirmations: usize) -> ArkInfo {

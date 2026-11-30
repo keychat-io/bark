@@ -11,15 +11,15 @@ readme = "README.md"
 [features]
 default = ["rand", "sqlite", "native", "tls-native-roots", "bitcoind-rpc"]
 
-onchain-bdk = ["bdk_wallet", "bark-bitcoin-ext/bdk"]
+onchain-bdk = ["bdk_wallet", "bdk_wallet/rusqlite", "bark-bitcoin-ext/bdk"]
 
 # Native bitcoind JSON-RPC backend for the on-chain layer.
 bitcoind-rpc = ["dep:bitcoind-async-client", "dep:zeromq", "bark-bitcoin-ext/rpc-async"]
 
 # The default persistence
-sqlite = ["rusqlite", "bdk_wallet/rusqlite"]
-# Compile SQLite from source instead of linking against the system library; useful for cross-compilation.
-sqlite-bundled = ["sqlite", "rusqlite/bundled"]
+sqlite = ["rusqlite"]
+# Compile SQLCipher from source instead of linking against the system SQLite.
+sqlite-bundled = ["sqlite", "rusqlite/bundled-sqlcipher"]
 # Used for testing, enables testing storage adaptor implementation
 filestore = ["tokio/fs"]
 indexed-db = ["dep:indexed-db", "dep:web-sys", "dep:serde-wasm-bindgen"]
@@ -119,8 +119,7 @@ indexed-db = { version = "0.4.2", optional = true }
 web-sys = { version = "0.3.83", optional = true }
 serde-wasm-bindgen = { version = "0.6.5", optional = true }
 
-# Storage clients crates
-rusqlite = { version = "0.31.0", features = ["chrono"], optional = true }
+rusqlite = { version = "0.43", features = ["chrono"], optional = true }
 
 wasm-bindgen-futures = { version = "0.4.56", optional = true }
 # Used by lock_manager::web_locks to call navigator.locks via js-sys::Reflect.
@@ -138,6 +137,8 @@ libc = "0.2"
 tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+tonic-prost.workspace = true
+prost.workspace = true
 ark-lib = { path = "../lib", features = [ "test-util" ] }
 bdk_wallet = { workspace = true, features = ["test-utils"] }
 

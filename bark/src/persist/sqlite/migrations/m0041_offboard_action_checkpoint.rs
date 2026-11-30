@@ -104,7 +104,9 @@ impl LegacyPendingOffboard {
 		let kind = OffboardKind::OffboardWhole { input_vtxo_ids: vtxo_ids.clone() };
 
 		Ok(Offboard {
+			recovery_automatic: false,
 			id,
+			initiated_at: None,
 			destination,
 			onchain_output_amount: placeholder_net,
 			committed_fee: placeholder_fee,

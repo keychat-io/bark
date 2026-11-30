@@ -89,6 +89,9 @@ pub const MAX_VTXO_KEY_GAP_LIMIT: u32 = 100_000;
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Embedding application's fixed identity, checked before first properties write.
+    #[serde(default)]
+    pub expected_server_pubkey: Option<bitcoin::secp256k1::PublicKey>,
 	/// The address of your ark server.
 	pub server_address: String,
 
@@ -226,6 +229,16 @@ pub struct Config {
 	/// Default value: 60
 	pub daemon_sync_interval_secs: u64,
 
+	/// Whether the daemon should automatically join every new round with VTXOs
+	/// selected by the maintenance refresh policy.
+	///
+	/// Integrators that own refresh cadence and user approval outside Bark can
+	/// disable this while keeping round progress, mailbox delivery, exit
+	/// monitoring, and periodic synchronization enabled.
+	///
+	/// Default value: true
+	pub daemon_auto_refresh: bool,
+
 	/// The number of pieces to split arkoor and lightning-send change into,
 	/// between 1 (no splitting) and 3 (the server's default arkoor fanout
 	/// limit of 4, minus the payment output).
@@ -262,6 +275,7 @@ impl Config {
 	pub fn network_default(network: Network) -> Self {
 		#[allow(deprecated)]
 		let mut ret = Self {
+			expected_server_pubkey: None,
 			server_address: "http://127.0.0.1:3535".to_owned(),
 			server_access_token: None,
 			user_agent: None,
@@ -283,6 +297,7 @@ impl Config {
 			offboard_required_confirmations: BlockDelta::new(2),
 			offboard_lost_tx_grace_period_secs: 3600,
 			daemon_sync_interval_secs: 60,
+			daemon_auto_refresh: true,
 			daemon_manual_sync: false,
 			change_vtxo_split_factor: 2,
 			vtxo_key_gap_limit: DEFAULT_VTXO_KEY_GAP_LIMIT,
@@ -403,4 +418,15 @@ mod test {
 
 		std::fs::remove_dir_all(&dir).ok();
 	}
+}
+
+#[cfg(test)]
+mod keychat_policy_tests {
+ use super::*;
+ #[test]
+ fn network_default_keeps_daemon_refresh_enabled_for_bark_clients() {
+  let config = Config::network_default(Network::Bitcoin);
+  assert!(config.daemon_auto_refresh);
+  assert!(!config.daemon_manual_sync);
+ }
 }

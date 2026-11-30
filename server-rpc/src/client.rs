@@ -97,7 +97,7 @@ mod transport {
 	/// - Uses a 10-minute keep-alive and overall request timeout to accommodate long-running RPCs.
 	/// - When `https` is used, the crate-configured root CAs are enabled and the SNI domain is set.
 	pub async fn connect(address: &str) -> Result<Transport, CreateEndpointError> {
-		Ok(create_endpoint(address)?.connect().await?)
+		create_endpoint(address)?.connect().await.map_err(CreateEndpointError::Connect)
 	}
 
 	/// Similar to [connect] but the HTTP/HTTPS connection is wrapped with a SOCKS5 proxy.
@@ -123,7 +123,7 @@ mod transport {
 			}
 		};
 		info!("Connecting to Ark server via SOCKS5 proxy {}...", proxy);
-		Ok(endpoint.connect_with_connector(connector).await?)
+		endpoint.connect_with_connector(connector).await.map_err(CreateEndpointError::Connect)
 	}
 
 	/// Creates an endpoint for the given server address which the application can use to create a
@@ -237,6 +237,9 @@ pub enum CreateEndpointError {
 	#[cfg(feature = "tonic-native")]
 	#[error(transparent)]
 	Transport(#[from] tonic::transport::Error),
+	#[cfg(feature = "tonic-native")]
+	#[error("failed to open gRPC connection: {0}")]
+	Connect(#[source] tonic::transport::Error),
 	#[cfg(feature = "socks5-proxy")]
 	#[error("invalid SOCKS5 proxy URI: {0:#}")]
 	InvalidProxyUri(http::uri::InvalidUri),
@@ -535,6 +538,21 @@ impl ServerConnection {
 		self.info.read().await.info.clone()
 	}
 
+	/// Reload fee/operating parameters without replacing the pinned server identity.
+	/// Errors propagate: a cached schedule is never a fallback for a fresh quote.
+	pub async fn refresh_ark_info(&self) -> Result<ArkInfo, ConnectError> {
+		let previous = self.ark_info().await;
+		let fresh = self.client.clone().ark_info(previous.network).await?;
+		fresh.fees.validate().map_err(|_| ConnectError::InvalidArkInfo(
+			ConvertError::from("invalid fee schedule"),
+		))?;
+		if fresh.server_pubkey != previous.server_pubkey || fresh.mailbox_pubkey != previous.mailbox_pubkey {
+			return Err(ConnectError::InvalidArkInfo(ConvertError::from("server identity changed")));
+		}
+		self.info.write().await.info = fresh.clone();
+		Ok(fresh)
+	}
+
 	/// Fetches the current offboard fee rate from the server.
 	pub async fn offboard_feerate(&self) -> Result<FeeRate, ConnectError> {
 		let resp = self.client.clone()
@@ -613,3 +631,7 @@ mod tests {
 			Err(ConnectError::InvalidProtocolVersionRange { .. })));
 	}
 }
+
+#[cfg(all(test, feature = "tonic-native"))]
+#[path = "client_fee_tests.rs"]
+mod fee_tests;

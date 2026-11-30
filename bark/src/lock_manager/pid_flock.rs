@@ -142,10 +142,13 @@ mod test {
 	use super::*;
 
 	fn tmp_dir() -> PathBuf {
+		// SystemTime resolution may let parallel tests choose the same directory.
+		static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+		let sequence = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let dir = std::env::temp_dir()
 			.join(format!("bark-pid-lockmgr-{}", std::process::id()))
-			.join(format!("{}", std::time::SystemTime::now()
-				.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+			.join(format!("{}-{}", std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), sequence));
 		let _ = fs::remove_dir_all(&dir);
 		dir
 	}
@@ -197,13 +200,15 @@ mod test {
 		let dir = tmp_dir();
 		let mgr = FlockPidLockManager::new(&dir).unwrap();
 
-		let g = mgr.try_lock("foo").await;
+		// The embedded MemoryLockManager shares its keyspace with the fcntl
+		// tests in this process. Keep fixtures disjoint without weakening contention.
+		let g = mgr.try_lock("bark.pid_flock.test.foo").await;
 		assert!(g.is_some());
 
-		let busy = mgr.try_lock("foo").await;
+		let busy = mgr.try_lock("bark.pid_flock.test.foo").await;
 		assert!(busy.is_none(), "same key should be blocked");
 
-		let g2 = mgr.try_lock("bar").await;
+		let g2 = mgr.try_lock("bark.pid_flock.test.bar").await;
 		assert!(g2.is_some(), "different key should be free");
 
 		let _ = fs::remove_dir_all(&dir);

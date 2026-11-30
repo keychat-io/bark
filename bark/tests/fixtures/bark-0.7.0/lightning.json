@@ -1,0 +1,28 @@
+{
+  "LightningSend": {
+    "invoice": "lntbs100u1p5j0x82sp5d0rwfh7tgrrlwsegy9rx3tzpt36cqwjqza5x4wvcjxjzscfaf6jspp5d8q7354dg3p8h0kywhqq5dq984r8f5en98hf9ln85ug0w8fx6hhsdqqcqzpc9qyysgqyk54v7tpzprxll7e0jyvtxcpgwttzk84wqsfjsqvcdtq47zt2wssxsmtjhz8dka62mdnf9jafhu3l4cpyfnsx449v4wstrwzzql2w5qqs8uh7p",
+    "original_payment_method": {
+      "type": "custom",
+      "value": "test"
+    },
+    "input_vtxo_ids": [],
+    "payment_amount": 1000,
+    "fee": 10,
+    "change_pieces": [
+      500,
+      500
+    ],
+    "htlc_key": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "htlc_expiry": 100,
+    "movement_id": 1,
+    "revocation_key": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "progress": {
+      "PaymentInitiated": {
+        "vtxo_ids": [],
+        "mailbox_id": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+        "movement_id": 1
+      }
+    },
+    "allow_exit_of_htlcs": false
+  }
+}

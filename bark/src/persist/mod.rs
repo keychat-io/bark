@@ -28,6 +28,7 @@ pub(crate) mod test_suite;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(all(target_arch = "wasm32", feature = "indexed-db"))]
 use anyhow::Context;
 use bitcoin::bip32::Fingerprint;
 use bitcoin::{Amount, Transaction, Txid};
@@ -77,6 +78,11 @@ use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait BarkPersister: Send + Sync + 'static {
+	/// One consistent read of VTXOs, rounds and refresh movement ownership.
+	async fn round_spend_snapshot(&self) -> anyhow::Result<crate::round::RoundSpendSnapshot> {
+		anyhow::bail!("storage does not support atomic round spend snapshots")
+	}
+
 	/// Check if the wallet is initialized.
 	///
 	/// Returns:
@@ -103,6 +109,16 @@ pub trait BarkPersister: Send + Sync + 'static {
 	/// Errors:
 	/// - Returns an error if the wallet is already initialized or if persistence fails.
 	async fn init_wallet(&self, properties: &WalletProperties) -> anyhow::Result<()>;
+
+	/// Random identity of this persisted database, independent of the wallet seed.
+	async fn maintenance_instance_id(&self) -> anyhow::Result<String> {
+		anyhow::bail!("durable maintenance identity unsupported")
+	}
+
+	/// Read the durable database identity without initializing one.
+	async fn existing_maintenance_instance_id(&self) -> anyhow::Result<Option<String>> {
+		Ok(None)
+	}
 
 	/// Initialize the onchain BDK wallet and return any previously stored ChangeSet.
 	///
@@ -224,6 +240,15 @@ pub trait BarkPersister: Send + Sync + 'static {
 		action_id: &str,
 	) -> anyhow::Result<Option<MovementId>>;
 
+	/// Preserve the action lookup for a pre-index movement before retiring its checkpoint.
+	async fn link_existing_movement_to_action(
+		&self, movement_id: MovementId, action_id: &str,
+	) -> anyhow::Result<()> {
+		ensure!(self.get_movement_id_by_action(action_id).await? == Some(movement_id),
+			"storage does not support indexing legacy action movements");
+		Ok(())
+	}
+
 	/// Removes the index from `action_id` to its movement, if there is one.
 	/// The movement itself does not change.
 	///
@@ -266,6 +291,26 @@ pub trait BarkPersister: Send + Sync + 'static {
 	/// - If retrieving the movements fails.
 	async fn get_all_movements(&self) -> anyhow::Result<Vec<Movement>>;
 
+	/// Pending movements with a durable Lightning recovery handoff marker.
+	async fn get_starting_lightning_recovery_movement_ids(&self) -> anyhow::Result<Vec<MovementId>> {
+		Ok(self.get_all_movements().await?.into_iter().filter(|movement| {
+			movement.status == crate::movement::MovementStatus::Pending
+				&& movement.metadata.contains_key("keychat_lightning_recovery")
+		}).map(|movement| movement.id).collect())
+	}
+
+	/// Find original scoped recovery records for this batch of live exits.
+	async fn get_scoped_recovery_movement_ids(&self, ids: &[VtxoId])
+		-> anyhow::Result<Vec<MovementId>>
+	{
+		if ids.is_empty() { return Ok(Vec::new()); }
+		Ok(self.get_all_movements().await?.into_iter().filter(|movement| {
+			(movement.metadata.contains_key("keychat_lightning_recovery")
+				|| movement.metadata.contains_key("keychat_offboard_recovery"))
+				&& movement.exited_vtxos.iter().any(|id| ids.contains(id))
+		}).map(|movement| movement.id).collect())
+	}
+
 	/// Get all movements for a given payment method
 	///
 	/// Parameters:
@@ -303,6 +348,25 @@ pub trait BarkPersister: Send + Sync + 'static {
 	/// Errors:
 	/// - returns an error of the existing round state could not be found or updated
 	async fn update_round_state(&self, round_state: &StoredRoundState) -> anyhow::Result<()>;
+
+	/// Persist issued-round ownership and its input locks in one transaction.
+	/// Called only after the server's issued funding transaction is verified.
+	/// Freeze a user-reviewed waiting participation before the existing exit
+	/// recovery owner takes over. No remote cancellation is implied.
+	async fn retire_scheduled_round_for_exit(&self, _id: RoundStateId, _expected: &[VtxoId]) -> anyhow::Result<()> {
+		bail!("atomic scheduled exit handoff unavailable")
+	}
+
+	/// Revoke waiting permissions when the server claims issuance but its
+	/// funding proof has not yet been verified. Preserve competing input locks.
+	async fn pause_scheduled_round(&self, _id: RoundStateId, _movement: MovementId) -> anyhow::Result<()> {
+		bail!("atomic scheduled-round pause unavailable")
+	}
+
+	async fn activate_scheduled_round(&self, _id: RoundStateId, _movement: MovementId) -> anyhow::Result<()> {
+		bail!("atomic scheduled-round activation unavailable")
+	}
+
 
 	/// Remove a pending round state from the db
 	///
@@ -517,6 +581,17 @@ pub trait BarkPersister: Send + Sync + 'static {
 		checkpoint: &WalletActionCheckpoint,
 	) -> anyhow::Result<()>;
 
+	/// Starts a new attempt under the same action ID. Durable storage can commit
+	/// the previous movement's unlink and the new checkpoint together.
+	async fn store_wallet_action_retry(
+		&self,
+		id: &WalletActionId,
+		checkpoint: &WalletActionCheckpoint,
+	) -> anyhow::Result<()> {
+		self.unlink_movement_from_action(id).await?;
+		self.upsert_wallet_action_checkpoint(id, checkpoint).await
+	}
+
 	/// Fetch a wallet action checkpoint by id.
 	///
 	/// Returns:
@@ -574,6 +649,19 @@ pub trait BarkPersister: Send + Sync + 'static {
 		payment_hash: PaymentHash,
 	) -> anyhow::Result<Option<SettledLightningReceive>>;
 
+	/// Record an exit signing witness without recording an offchain settlement.
+	async fn record_lightning_receive_exit_witness(
+		&self, hash: PaymentHash, preimage: Preimage, invoice: &Bolt11Invoice, amount: Amount,
+	) -> anyhow::Result<()> {
+		let _ = (hash, preimage, invoice, amount);
+		bail!("storage does not support Lightning receive exit witnesses")
+	}
+
+	/// Read the preimage for signing a receive exit, including an exit-only fact.
+	async fn lightning_receive_exit_witness(&self, hash: PaymentHash) -> anyhow::Result<Option<Preimage>> {
+		Ok(self.get_settled_lightning_receive(hash).await?.map(|receipt| receipt.preimage))
+	}
+
 	/// Store an entry indicating a [Vtxo] is being exited.
 	///
 	/// Parameters:
@@ -582,6 +670,19 @@ pub trait BarkPersister: Send + Sync + 'static {
 	/// Errors:
 	/// - Returns an error if the entry cannot be stored.
 	async fn store_exit_vtxo_entry(&self, exit: &StoredExit) -> anyhow::Result<()>;
+
+	/// Atomically compare the reviewed input state/holder, find or create its
+	/// exit movement, and record the exit. Rejection must create neither record.
+	async fn start_exit_checked(
+		&self,
+		exit: StoredExit,
+		expected_state: &VtxoState,
+		update: MovementUpdate,
+	) -> anyhow::Result<(StoredExit, bool)> {
+		let _ = (exit, expected_state, update);
+		anyhow::bail!("storage does not support atomic exit input admission")
+	}
+
 
 	/// Remove an exit entry for a given [Vtxo] ID.
 	///
@@ -618,6 +719,17 @@ pub trait BarkPersister: Send + Sync + 'static {
 	/// Errors:
 	/// - Returns an error if the query fails.
 	async fn get_exit_vtxo_entry(&self, id: &VtxoId) -> anyhow::Result<Option<StoredExit>>;
+
+	/// Reads live or finished exits for an exact set of VTXOs.
+	async fn get_exit_vtxo_entries_by_ids(&self, ids: &[VtxoId]) -> anyhow::Result<Vec<StoredExit>> {
+		let mut exits = Vec::new();
+		for id in ids {
+			if let Some(exit) = self.get_exit_vtxo_entry(id).await? {
+				exits.push(exit);
+			}
+		}
+		Ok(exits)
+	}
 
 	/// Store a child transaction related to an exit transaction.
 	///
@@ -751,6 +863,7 @@ pub trait BarkPersister: Send + Sync + 'static {
 	/// recovering from seed must still learn about them to claim the funds.
 	/// Spent VTXOs were forfeited to the server and carry no recoverable
 	/// value.
+	/// Quarantined epoch recovery VTXOs await trusted evidence before registration.
 	async fn get_unregistered_vtxo_ids(&self) -> anyhow::Result<Vec<VtxoId>>;
 }
 
@@ -777,13 +890,10 @@ pub async fn platform_default(
 	#[cfg(all(any(unix, windows), not(target_arch = "wasm32"), feature = "sqlite"))]
 	{
 		let _ = wallet_fingerprint;
-		let datadir = datadir.context("datadir argument is required for this platform")?;
-		let dbfile = {
-			let mut buf = datadir.into();
-			buf.push(crate::persist::sqlite::DEFAULT_DB_FILE);
-			buf
-		};
-		return Ok(Arc::new(crate::persist::sqlite::SqliteClient::open(dbfile)?));
+		let _ = datadir;
+		bail!(
+			"persist::platform_default is disabled for Keychat Bark builds; pass an explicit SQLCipher persister",
+		);
 	}
 
 	bail!("persist::platform_default: no default backend for this target");

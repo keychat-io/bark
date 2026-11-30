@@ -161,7 +161,7 @@ impl TrustedBalance {
 	}
 }
 
-/// The [bdk_wallet::KeychainKind] that is always used, because we only use a single keychain.
+/// The [bdk_wallet::KeychainKind] used for receive addresses.
 pub const KEYCHAIN: bdk_wallet::KeychainKind = bdk_wallet::KeychainKind::External;
 
 
@@ -325,11 +325,20 @@ pub trait WalletExt: BorrowMut<Wallet> {
 		&self,
 		desc: impl IntoWalletDescriptor,
 	) -> Result<SignersContainer, BuildSignersError> {
+		self.build_keychain_signers(KEYCHAIN, desc)
+	}
+
+	/// Build the software signers for a specific wallet keychain.
+	fn build_keychain_signers(
+		&self,
+		keychain: bdk_wallet::KeychainKind,
+		desc: impl IntoWalletDescriptor,
+	) -> Result<SignersContainer, BuildSignersError> {
 		let wallet = self.borrow();
 		let (public_desc, keymap) = desc
 			.into_wallet_descriptor(wallet.secp_ctx(), wallet.network().into())
 			.map_err(BuildSignersError::Descriptor)?;
-		if public_desc != *wallet.public_descriptor(KEYCHAIN) {
+		if public_desc != *wallet.public_descriptor(keychain) {
 			return Err(BuildSignersError::DescriptorMismatch);
 		}
 		if !public_desc.for_each_key(|pk| keymap.contains_key(pk)) {
@@ -426,7 +435,7 @@ pub trait WalletExt: BorrowMut<Wallet> {
 		&mut self,
 		tx: &Transaction,
 		fees: MakeCpfpFees,
-		signers: &SignersContainer,
+		signers: &[&SignersContainer],
 	) -> Result<Transaction, CpfpInternalError> {
 		let wallet = self.borrow_mut();
 		let (fee_anchor_point, fee_anchor_txout) = tx.fee_anchor()
@@ -438,7 +447,7 @@ pub trait WalletExt: BorrowMut<Wallet> {
 		let extra_fee_needed = parent_weight * fees.effective();
 
 		// Since BDK doesn't allow tx without recipients, we add a drain output.
-		let change_addr = wallet.next_unused_address(KEYCHAIN);
+		let change_addr = wallet.next_unused_address(bdk_wallet::KeychainKind::Internal);
 
 		// We will loop, constructing the transaction and signing it until we exceed the effective
 		// fee rate and meet any minimum fee requirements
@@ -466,7 +475,7 @@ pub trait WalletExt: BorrowMut<Wallet> {
 				trust_witness_utxo: true,
 				..Default::default()
 			};
-			let finalized = wallet.sign_with_signers(&mut psbt, &[signers], opts)
+			let finalized = wallet.sign_with_signers(&mut psbt, signers, opts)
 				.map_err(|e| CpfpInternalError::Signer(e))?;
 			if !finalized {
 				return Err(CpfpInternalError::FinalizeError("finalization failed".into()));

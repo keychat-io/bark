@@ -101,6 +101,13 @@ impl FcntlPidLockManager {
 		fs::create_dir_all(&datadir)
 			.with_context(|| format!("failed to create datadir {}", datadir.display()))
 			.map_err(&setup)?;
+		// The process registry must identify the dataset, including symlink
+		// aliases such as macOS /var and /private/var. Otherwise a second
+		// same-process fcntl acquisition succeeds and dropping it releases
+		// the first owner's OS lock as well.
+		let datadir = fs::canonicalize(&datadir).map_err(|source| PidLockError::SetupFailed {
+			datadir: datadir.clone(), source: source.into(),
+		})?;
 
 		// POSIX fcntl locks are scoped to (process, inode), so a second
 		// `fcntl(F_SETLK)` from the same process on the same file would
@@ -197,12 +204,13 @@ mod test {
 	use super::*;
 
 	fn tmp_dir() -> PathBuf {
-		let dir = std::env::temp_dir()
-			.join(format!("bark-pid-fcntl-lockmgr-{}", std::process::id()))
-			.join(format!("{}", std::time::SystemTime::now()
-				.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-		let _ = fs::remove_dir_all(&dir);
-		dir
+		// Concurrent tests can observe the same clock tick. Reserve a unique
+		// directory instead of deleting a path another test may already hold.
+		tempfile::Builder::new()
+			.prefix("bark-pid-fcntl-lockmgr-")
+			.tempdir()
+			.unwrap()
+			.keep()
 	}
 
 	#[tokio::test]

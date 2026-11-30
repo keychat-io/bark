@@ -51,10 +51,9 @@ pub struct Balance {
 	/// them when a round attempt starts, a delegated one once the server has
 	/// issued the round and its funding transaction has been seen.
 	pub pending_in_round: Amount,
-	/// Sats in VTXOs whose unilateral exit has committed on-chain but which
-	/// have not been claimed to the on-chain wallet yet. These VTXOs are
-	/// [`crate::vtxo::VtxoStateKind::Exited`] and unusable in the Ark protocol.
-	/// An exit that can still be canceled isn't counted here.
+	/// Sats in VTXOs committed to an operation recovery exit or whose exit
+	/// chain has broadcast. These VTXOs remain unavailable until claimed
+	/// to the on-chain wallet.
 	pub pending_exit: Amount,
 	/// Sats in board VTXOs that are waiting for enough on-chain confirmations
 	/// to be registered with the Ark server. A board whose funding transaction
@@ -143,6 +142,21 @@ impl Wallet {
 			},
 		};
 
+		self.balance_at(tip, max_exit_depth).await
+	}
+
+	/// Read the durable balance without contacting the chain or server. If no
+	/// chain tip has been observed, callers can still use the tracked amounts,
+	/// but cannot use the spendable/refresh split.
+	pub async fn local_balance(&self) -> anyhow::Result<(Balance, Option<BlockHeight>, Option<u16>)> {
+		let tip = self.inner.chain.last_observed_tip().await;
+		let max_exit_depth = self.ark_info().await.ok().flatten().map(|info| info.max_vtxo_exit_depth);
+		Ok((self.balance_at(tip, max_exit_depth).await?, tip, max_exit_depth))
+	}
+
+	async fn balance_at(
+		&self, tip: Option<BlockHeight>, max_exit_depth: Option<u16>,
+	) -> anyhow::Result<Balance> {
 		// Every VTXO the balance can count, read once.
 		let vtxos = self.inner.db.get_vtxos_by_state(
 			&[VtxoStateKind::Spendable, VtxoStateKind::Locked, VtxoStateKind::Exited],
@@ -209,11 +223,22 @@ impl Wallet {
 		// lock may be held for a while by an exit in progress.
 		let exits = self.inner.db
 			.get_exit_vtxo_entries_with_states(ExitStateKind::LIVE_STATES).await?;
+		let locked_exit_ids = exits.iter().filter_map(|exit| {
+			let vtxo = vtxos.get(&exit.vtxo_id)?;
+			(matches!(vtxo.state, VtxoState::Locked { .. }) && !counted.contains(&vtxo.id()))
+				.then_some(vtxo.id())
+		}).collect::<Vec<_>>();
+		let scoped_exit_ids = self.scoped_locked_exit_ids(&locked_exit_ids).await?;
 		for exit in exits {
+			let vtxo = vtxos.get(&exit.vtxo_id);
+			if let Some(v) = vtxo && scoped_exit_ids.contains(&exit.vtxo_id) {
+				balance.pending_exit += v.amount();
+				continue;
+			}
 			if !exit.state.warrants_exited_vtxo() {
 				continue;
 			}
-			match vtxos.get(&exit.vtxo_id) {
+			match vtxo {
 				Some(v) if v.state == VtxoState::Exited => balance.pending_exit += v.amount(),
 				Some(v) => warn!("Exit of VTXO {} has committed but the VTXO is {:?}",
 					exit.vtxo_id, v.state,
@@ -225,6 +250,37 @@ impl Wallet {
 		}
 
 		Ok(balance)
+	}
+
+	/// Original recovery evidence gives the exit owner these locked inputs
+	/// before broadcasting. Match both the movement and the live exit IDs.
+	async fn scoped_locked_exit_ids(&self, locked_exits: &[VtxoId]) -> anyhow::Result<HashSet<VtxoId>> {
+		let mut result = HashSet::new();
+		if locked_exits.is_empty() {
+			return Ok(result);
+		}
+		let owners = self.scoped_recovery_movement_ids(locked_exits).await?;
+		let locked_exits: HashSet<_> = locked_exits.iter().copied().collect();
+		for id in owners {
+			let movement = self.inner.db.get_movement_by_id(id).await?;
+			if let Some(recovery) = crate::LightningRecovery::from_movement(&movement)
+				&& recovery.status == crate::LightningRecoveryStatus::ExitStarted
+			{
+				result.extend(recovery.vtxo_ids.into_iter().filter(|id| locked_exits.contains(id)));
+				continue;
+			}
+			let mut exited = movement.exited_vtxos;
+			exited.sort_unstable();
+			if movement.metadata.contains_key(crate::actions::offboard::OFFBOARD_RECOVERY_METADATA_KEY)
+				&& let Some(recovery) = self.offboard_recovery_for_movement(id).await?
+				&& matches!(recovery.state, crate::actions::offboard::OffboardRecoveryState::ExitStarted(_))
+				&& movement.status == crate::movement::MovementStatus::Failed
+				&& exited == recovery.vtxo_ids
+			{
+				result.extend(recovery.vtxo_ids.into_iter().filter(|id| locked_exits.contains(id)));
+			}
+		}
+		Ok(result)
 	}
 }
 

@@ -24,7 +24,7 @@
 use std::fmt;
 use std::ops::Deref;
 
-use bitcoin::Weight;
+use bitcoin::{Amount, FeeRate, Weight};
 use bitcoin_ext::BlockHeight;
 
 use ark::Vtxo;
@@ -51,6 +51,8 @@ pub enum VtxoLockHolder {
 	/// A pre-action subsystem (round, offboard, board, lightning
 	/// receive). The movement is used as a stable handle.
 	Movement { id: MovementId },
+	/// A validated epoch recovery body awaiting independently trusted status.
+	EpochRecovery,
 }
 
 impl From<MovementId> for VtxoLockHolder {
@@ -153,6 +155,10 @@ pub enum VtxoState {
 }
 
 impl VtxoState {
+	pub(crate) const EPOCH_RECOVERY_PENDING: Self = Self::Locked {
+		holder: Some(VtxoLockHolder::EpochRecovery),
+	};
+
 	/// Returns the compact [VtxoStateKind] discriminator for this rich state.
 	pub fn kind(&self) -> VtxoStateKind {
 		match self {
@@ -201,6 +207,20 @@ pub struct WalletVtxo {
 	/// migration can reset it to re-upload every VTXO.
 	#[serde(default)]
 	pub registered: bool,
+}
+
+impl WalletVtxo {
+	/// Conservative unilateral-exit cost estimate, matching Bark's refresh
+	/// strategy (`exit chain weight * 2` to allow for CPFP children).
+	pub fn estimated_exit_cost(&self, fee_rate: FeeRate) -> Amount {
+		fee_rate * self.exit_tx_weight * 2
+	}
+
+	/// Whether the current fee rate makes a unilateral exit cost at least the
+	/// value carried by this VTXO.
+	pub fn is_uneconomical_to_exit(&self, fee_rate: FeeRate) -> bool {
+		self.amount() < self.estimated_exit_cost(fee_rate)
+	}
 }
 
 impl VtxoRef for WalletVtxo {

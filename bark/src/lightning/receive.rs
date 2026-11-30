@@ -7,7 +7,7 @@ use lightning_invoice::Bolt11Invoice;
 use log::{error, info, warn};
 use server_rpc::protos;
 
-use ark::lightning::{Bolt11InvoiceExt, Preimage, PaymentHash};
+use ark::lightning::{Preimage, PaymentHash};
 
 use crate::Wallet;
 use crate::actions::{DriveMode, WalletAction};
@@ -16,7 +16,7 @@ use crate::actions::lightning::receive::{
 	ln_recv_action_id, start_lightning_receive
 };
 use crate::movement::MovementStatus;
-use crate::movement::update::MovementUpdate;
+use crate::LightningRecoveryDirection;
 use crate::vtxo::VtxoStateKind;
 
 /// Builds a [`Bolt11Invoice`] for an incoming lightning payment, see
@@ -177,17 +177,18 @@ impl Wallet {
 			.and_then(|cp| cp.into_lightning_receive()))
 	}
 
-	/// Look up the preimage for a receive by payment hash, for witnessing
-	/// an on-chain exit of an HTLC-recv vtxo. Checks the permanent settled
-	/// record (written on both successful claim and exit) first, then any
-	/// in-progress checkpoint.
+	/// Look up a preimage solely for witnessing an already disclosed receive's exit.
 	pub(crate) async fn lightning_receive_preimage(&self, hash: PaymentHash)
 		-> anyhow::Result<Option<Preimage>>
 	{
-		if let Some(settled) = self.inner.db.get_settled_lightning_receive(hash).await? {
-			return Ok(Some(settled.preimage));
+		if let Some(preimage) = self.inner.db.lightning_receive_exit_witness(hash).await? {
+			return Ok(Some(preimage));
 		}
-		if let Some(cp) = self.lightning_receive_checkpoint(hash).await? {
+		if let Some(cp) = self.lightning_receive_checkpoint(hash).await?
+			&& matches!(cp.progress, Progress::PreimageRevealed(_))
+		{
+			ensure!(cp.payment_preimage.compute_payment_hash() == hash,
+				"Lightning receive checkpoint preimage is mismatched");
 			return Ok(Some(cp.payment_preimage));
 		}
 		Ok(None)
@@ -197,11 +198,23 @@ impl Wallet {
 	pub async fn lightning_receive_state(&self, hash: PaymentHash)
 		-> anyhow::Result<LightningReceiveState>
 	{
-		if let Some(settled) = self.inner.db.get_settled_lightning_receive(hash).await? {
-			return Ok(LightningReceiveState::Settled(settled));
-		}
+		let settled = self.inner.db.get_settled_lightning_receive(hash).await?;
 		if let Some(cp) = self.lightning_receive_checkpoint(hash).await? {
+			let movement_id = match &cp.progress {
+				Progress::PreimageRevealed(htlcs) | Progress::HtlcsReady(htlcs) => Some(htlcs.movement_id),
+				Progress::Delivering(delivery) => Some(delivery.movement_id),
+				Progress::AwaitingPayment => None,
+			};
+			if let Some(settled) = settled
+				&& let Some(id) = movement_id
+				&& self.inner.db.get_movement_by_id(id).await?.status == MovementStatus::Successful
+			{
+				return Ok(LightningReceiveState::Settled(settled));
+			}
 			return Ok(LightningReceiveState::InProgress(cp));
+		}
+		if let Some(settled) = settled {
+			return Ok(LightningReceiveState::Settled(settled));
 		}
 		bail!("no pending lightning receive found for this payment hash");
 	}
@@ -309,75 +322,40 @@ impl Wallet {
 		}
 	}
 
-	/// Fall back to exiting a stuck lightning receive's HTLC vtxos on-chain.
-	///
-	/// Once the preimage has been revealed, a failed claim leaves the receive
-	/// pending rather than auto-exiting (see [`Progress::PreimageRevealed`]).
-	/// This lets the caller explicitly publish the preimage on-chain by
-	/// exiting the HTLC vtxos, finishing the receive as failed.
-	///
-	/// Preconditions:
-	/// - the preimage must already have been revealed (the receive is in
-	///   [`Progress::PreimageRevealed`]);
-	/// - the HTLC vtxos must still be present.
+	/// Fall back to exiting a Lightning receive after preimage disclosure.
+	/// Use the reviewed recovery APIs to show fees before confirmation.
 	pub async fn attempt_lightning_receive_exit(
 		&self,
 		payment: impl Into<PaymentHash>,
 	) -> anyhow::Result<()> {
 		let hash = payment.into();
-		// Don't fight a live drive of the same action.
-		let checkpoint = self.try_lock_action::<LightningReceive>(&ln_recv_action_id(hash)).await?
-			.context("receive operation already in progress for this payment")?;
-
-		let recv = checkpoint.get()
+		let recv = self.lightning_receive_checkpoint(hash).await?
 			.context("no pending lightning receive found for this payment hash")?;
-
-		let htlcs = match &recv.progress {
-			Progress::PreimageRevealed(htlcs) => htlcs,
-			_ => bail!("preimage must be revealed before attempting to exit"),
+		let Progress::PreimageRevealed(htlcs) = &recv.progress else {
+			bail!("preimage must be revealed before attempting to exit");
 		};
-
-		self.exit_lightning_receive_htlcs(recv, htlcs).await?;
-
-		// The receive is now terminal: release any locks and drop the
-		// checkpoint row.
-		checkpoint.finish(self).await
+		self.exit_lightning_receive_htlcs(&recv, htlcs).await
 	}
 
-	/// Escalation: when the preimage has been revealed but the claim cannot
-	/// complete, exit the HTLC vtxos on-chain and finish the movement as
-	/// failed. Driven explicitly by the caller via
-	/// [`Wallet::attempt_lightning_receive_exit`]; the receive is never
-	/// auto-exited.
+	/// Compatibility entry point for callers supplying the receive checkpoint.
+	/// The exact operation and its HTLC inputs are revalidated before exit.
 	pub async fn exit_lightning_receive_htlcs(
 		&self,
 		recv: &LightningReceive,
 		htlcs: &Htlcs,
 	) -> anyhow::Result<()> {
-		warn!("Exiting HTLC VTXOs for lightning receive {}", recv.payment_hash);
-
-		let mut vtxos = Vec::with_capacity(htlcs.vtxo_ids.len());
-		for id in htlcs.vtxo_ids.iter() {
-			vtxos.push(self.get_vtxo_by_id(*id).await?.vtxo);
+		let recovery = self.lightning_recovery(htlcs.movement_id).await?
+			.context("Lightning receive no longer eligible for recovery")?;
+		let mut ids = htlcs.vtxo_ids.clone();
+		ids.sort_unstable();
+		ensure!(recovery.direction == LightningRecoveryDirection::Receive
+			&& recovery.payment_hash == recv.payment_hash && recovery.vtxo_ids == ids,
+			"Lightning receive recovery inputs changed");
+		if recovery.status != crate::LightningRecoveryStatus::Eligible {
+			return self.resume_lightning_recovery_exit(&recovery).await;
 		}
-		let vtxo_refs = vtxos.iter().collect::<Vec<_>>();
-		self.inner.exit.start_exit_for_vtxos(&vtxo_refs).await?;
-
-		self.inner.movements.finish_movement_with_update(
-			htlcs.movement_id,
-			MovementStatus::Failed,
-			MovementUpdate::new().exited_vtxos(vtxo_refs),
-		).await?;
-
-		// We only exit once the preimage has been revealed (Claiming phase), so
-		// record it permanently: the exit subsystem needs it to witness the
-		// on-chain HTLC-recv spend, possibly after this checkpoint is gone.
-		let amount = recv.invoice.get_payment_amount(None).unwrap_or(Amount::ZERO);
-		self.inner.db.record_settled_lightning_receive(
-			recv.payment_hash, recv.payment_preimage, &recv.invoice, amount,
-		).await?;
-
-		Ok(())
+		let fee = self.estimate_emergency_exit_fee_with_funding(&ids, None, None).await?;
+		self.start_lightning_recovery_exit(&recovery, &fee).await
 	}
 
 	/// Drive a lightning receive forward (e.g. to claim an inbound payment).

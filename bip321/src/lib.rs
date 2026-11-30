@@ -1112,9 +1112,9 @@ mod tests {
 
 	#[test]
 	fn message_with_unicode() {
-		let uri = parse_no_ext("bitcoin:1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa?message=%E4%B8%96%E7%95%8C")
+		let uri = parse_no_ext("bitcoin:1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa?message=Hello%20%F0%9F%8C%8D")
 		.unwrap();
-		assert_eq!(uri.message().unwrap(), "世界");
+		assert_eq!(uri.message().unwrap(), "Hello 🌍");
 	}
 
 	#[test]

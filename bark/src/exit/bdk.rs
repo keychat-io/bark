@@ -1,5 +1,6 @@
 
 use anyhow::Context;
+use ark::VtxoId;
 use bitcoin::FeeRate;
 use log::warn;
 
@@ -35,6 +36,17 @@ impl Exit {
 		wallet: &Wallet,
 		fee_rate_override: Option<FeeRate>,
 	) -> anyhow::Result<Option<Vec<ExitProgressStatus>>> {
+		self.progress_exits_with_cpfp_except(wallet, fee_rate_override, &[]).await
+	}
+
+	/// Progress tracked exits while holding new fee children for the exact VTXOs
+	/// whose first CPFP still needs funding or an economic review from the caller.
+	pub async fn progress_exits_with_cpfp_except(
+		&self,
+		wallet: &Wallet,
+		fee_rate_override: Option<FeeRate>,
+		blocked_new_cpfp: &[VtxoId],
+	) -> anyhow::Result<Option<Vec<ExitProgressStatus>>> {
 		let onchain_arc = wallet.inner.onchain.as_ref()
 			.context("no onchain wallet configured; cannot progress exits")?;
 
@@ -46,6 +58,20 @@ impl Exit {
 		};
 
 		for req in self.exits_needing_cpfp().await {
+			let exit_txid = req.exit_tx.compute_txid();
+			if req.rbf_requirement.is_none() {
+				if blocked_new_cpfp.contains(&req.vtxo_id) {
+					continue;
+				}
+				match wallet.board_allows_first_exit_cpfp(req.vtxo_id, exit_txid).await {
+					Ok(true) => {},
+					Ok(false) => continue,
+					Err(error) => {
+						warn!("Cannot verify original board funding for {}: {error:#}", req.vtxo_id);
+						continue;
+					},
+				}
+			}
 			let fees = match req.rbf_requirement {
 				None => MakeCpfpFees::Effective(fee_rate),
 				Some(rbf) => {
@@ -80,7 +106,6 @@ impl Exit {
 				onchain.store_signed_p2a_cpfp(&tx).await?;
 				tx
 			};
-			let exit_txid = req.exit_tx.compute_txid();
 			self.provide_cpfp_tx(wallet, exit_txid, child_tx).await?;
 		}
 

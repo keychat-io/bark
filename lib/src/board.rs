@@ -878,4 +878,3 @@ mod test {
 		assert_eq!(zero_amount_after_fee_err, Some(BoardFundingError::ZeroAmountAfterFee { amount: fee, fee }));
 	}
 }
-

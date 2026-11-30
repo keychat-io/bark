@@ -193,6 +193,15 @@ impl RefreshFees {
 		calc_ppm_expiry_fee(None, &self.ppm_expiry_table, vtxos)
 	}
 
+	/// Unrounded contribution of one refresh input. Accumulate these before
+	/// rounding and adding the base fee, exactly as `calculate` does.
+	pub fn input_fee(&self, input: VtxoFeeInfo) -> PpmFee {
+		let rate = self.ppm_expiry_table.iter().rfind(|entry| {
+			input.expiry_blocks >= entry.expiry_blocks_threshold
+		}).map_or(PpmFeeRate::ZERO, |entry| entry.ppm);
+		input.amount * rate
+	}
+
 }
 
 /// Fees for lightning receive operations.
@@ -302,6 +311,11 @@ impl PpmFee {
 	/// Returns `None` if the sum overflows.
 	pub fn checked_add(self, other: PpmFee) -> Option<PpmFee> {
 		Some(PpmFee(self.0.checked_add(other.0)?))
+	}
+
+	/// Exact difference without rounding, or `None` on underflow.
+	pub fn checked_sub(self, other: PpmFee) -> Option<PpmFee> {
+		Some(PpmFee(self.0.checked_sub(other.0)?))
 	}
 }
 

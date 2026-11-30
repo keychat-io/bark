@@ -25,6 +25,14 @@
 //! - [`settle_offboard`] marks the vtxos spent and finalises the movement
 //!   once the tx has enough confirmations.
 
+mod recovery;
+
+pub use self::recovery::{
+	OFFBOARD_RECOVERY_METADATA_KEY, OffboardRecovery, OffboardRecoveryQuote, OffboardRecoveryQuoteChanged,
+	OffboardRecoveryState, RegistrationRecovery,
+};
+pub(crate) use self::recovery::SplitRegistrationFailed;
+
 use std::collections::HashSet;
 use std::iter;
 use std::time::Duration;
@@ -45,7 +53,7 @@ use ark::vtxo::VtxoRef;
 use bitcoin_ext::{BlockDelta, TxStatus};
 use server_rpc::{protos, TryFromBytes};
 
-use crate::{Wallet, WalletVtxo};
+use crate::{FeeEstimate, Wallet, WalletVtxo};
 use crate::actions::{
 	abort, or_retry, retry, Advance, AdvanceError, IntoAdvanceResult, RetryUnlessRejected,
 	WalletAction, WalletActionCheckpoint, WalletActionId,
@@ -60,12 +68,38 @@ use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind};
 /// mempool or has too few confirmations.
 pub(crate) const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Gives the registration owner time to persist a failed attempt before the
+/// embedding wallet's maintenance deadline can cancel the enclosing drive.
+const SPLIT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Returned when an embedding application asks Bark to execute an offboard
+/// only if the quote displayed to the user still matches the inputs and fees
+/// used to create the durable action checkpoint.
+#[derive(Debug)]
+pub struct OffboardQuoteChanged {
+	pub current: FeeEstimate,
+}
+
+impl std::fmt::Display for OffboardQuoteChanged {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "offboard quote changed")
+	}
+}
+
+impl std::error::Error for OffboardQuoteChanged {}
+
+fn offboard_quotes_match(expected: &FeeEstimate, current: &FeeEstimate) -> bool {
+	expected.matches_confirmed_quote(current)
+}
+
 /// An outgoing offboard, persisted as a single checkpoint row and
 /// driven across crashes by the executor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offboard {
 	// Set at start, immutable thereafter:
 	pub id: WalletActionId,
+	#[serde(default)]
+	pub initiated_at: Option<chrono::DateTime<chrono::Local>>,
 	pub destination: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
 	#[serde(with = "bitcoin::amount::serde::as_sat")]
 	pub onchain_output_amount: Amount,
@@ -75,6 +109,8 @@ pub struct Offboard {
 	pub kind: OffboardKind,
 
 	// Mutable state:
+	#[serde(default = "recovery::legacy_automatic_recovery")]
+	pub recovery_automatic: bool,
 	pub progress: Progress,
 }
 
@@ -152,6 +188,8 @@ pub enum Progress {
 	ArkoorRegistrationRequired {
 		offboard_vtxo_ids: Vec<VtxoId>,
 		change_vtxo_ids: Vec<VtxoId>,
+		#[serde(default)]
+		recovery: RegistrationRecovery,
 	},
 	/// VTXOs are locked, (potential) split is done, now we can start the actual offboard.
 	ReadyForOffboard {
@@ -239,7 +277,10 @@ impl WalletAction for Offboard {
 			Progress::SplitWithArkoor => {
 				arkoor_split_offboard(wallet, &self).await?
 			}
-			Progress::ArkoorRegistrationRequired { ref offboard_vtxo_ids, ref change_vtxo_ids } => {
+			Progress::ArkoorRegistrationRequired { recovery: RegistrationRecovery::Starting(_), .. } => {
+				return Ok(Advance::Park { state: self, wake_after: None, error: None });
+			},
+			Progress::ArkoorRegistrationRequired { ref offboard_vtxo_ids, ref change_vtxo_ids, .. } => {
 				register_arkoor_split(wallet, &self, offboard_vtxo_ids, change_vtxo_ids).await?
 			},
 			Progress::ReadyForOffboard { ref offboard_vtxo_ids, .. } => {
@@ -318,7 +359,7 @@ impl WalletAction for Offboard {
 	fn pending_balance_vtxo_ids(&self) -> Vec<VtxoId> {
 		match &self.progress {
 			Progress::Start | Progress::SplitWithArkoor => self.kind.vtxo_ids().clone(),
-			Progress::ArkoorRegistrationRequired { offboard_vtxo_ids, change_vtxo_ids } => {
+			Progress::ArkoorRegistrationRequired { offboard_vtxo_ids, change_vtxo_ids, .. } => {
 				offboard_vtxo_ids.iter().chain(change_vtxo_ids).copied().collect()
 			},
 			Progress::ReadyForOffboard { offboard_vtxo_ids, .. }
@@ -327,6 +368,16 @@ impl WalletAction for Offboard {
 			=> offboard_vtxo_ids.clone(),
 			Progress::AwaitingConfirmations { .. } => Vec::new(),
 		}
+	}
+
+	async fn on_retry(mut self, _wallet: &Wallet, error: anyhow::Error) -> Advance<Self> {
+		if error.is::<SplitRegistrationFailed>()
+			&& let Progress::ArkoorRegistrationRequired { recovery, .. } = &mut self.progress
+			&& *recovery == RegistrationRecovery::Unobserved
+		{
+			*recovery = RegistrationRecovery::Failed;
+		}
+		Advance::Retry { state: self, error }
 	}
 
 	/// The step can't be completed as-is: the server rejected the request
@@ -346,10 +397,9 @@ impl WalletAction for Offboard {
 				or_retry!(self, fail_offboard_movement(wallet, &self).await);
 				Advance::Failed(error)
 			},
-			Progress::ArkoorRegistrationRequired { offboard_vtxo_ids, .. } |
-			Progress::ReadyForBroadcast { offboard_vtxo_ids, .. } => {
-				// TODO: should we auto-exit here ?
-				error!("Server rejected VTXOs, consider exiting: {:?}", offboard_vtxo_ids);
+			Progress::ArkoorRegistrationRequired { .. } | Progress::ReadyForBroadcast { .. } => {
+				// Actual registration failures and signed transaction broadcast failures retry.
+				// Neither phase releases inputs on an unexpected abort.
 				Advance::Park { state: self, wake_after: None, error: Some(error) }
 			},
 			Progress::ReadyForOffboard { offboard_vtxo_ids, prior_txid: Some(prior_txid) } => {
@@ -440,6 +490,7 @@ pub(crate) async fn start_offboard(
 	wallet: &Wallet,
 	destination: bitcoin::Address,
 	spec: StartOffboardSpec,
+	expected_quote: Option<&FeeEstimate>,
 ) -> anyhow::Result<Offboard> {
 	let (srv, ark) = wallet.require_server().await?;
 	let offboard_feerate = srv.offboard_feerate().await?;
@@ -475,13 +526,9 @@ pub(crate) async fn start_offboard(
 			if amount < dust {
 				bail!("the minimum you can send to {} is {}", destination, dust);
 			}
-			let (vtxos, fee) = wallet.spend_input_selection().await?
-				.max_inputs(srv.ark_info().await.max_offboard_inputs)
-				.fee_scheme(wallet.chain().tip().await?, |a, v| {
-					ark.fees.offboard.calculate(&destination_spk, a, offboard_feerate, v)
-						.ok_or_else(|| anyhow!("failed to calculate offboard fee for {}", a))
-				})
-				.select(wallet.spendable_vtxos().await?, amount)?;
+			let (vtxos, fee) = wallet.select_send_onchain_inputs(
+				&destination, amount, offboard_feerate,
+			).await?;
 
 			let (_, arkoor_key_index) = wallet.derive_store_next_keypair().await
 				.context("failed to create new keypair")?;
@@ -511,13 +558,27 @@ pub(crate) async fn start_offboard(
 		bail!("offboard inputs must not contain duplicates");
 	}
 
+	if let Some(expected) = expected_quote {
+		let current = FeeEstimate::new(
+			net_amount.checked_add(fee).context("offboard gross amount overflow")?,
+			fee,
+			net_amount,
+			kind.vtxo_ids().clone(),
+		);
+		if !offboard_quotes_match(expected, &current) {
+			return Err(OffboardQuoteChanged { current }.into());
+		}
+	}
+
 	Ok(Offboard {
 		id,
+		initiated_at: Some(chrono::Local::now()),
 		kind,
 		destination: destination.into_unchecked(),
 		onchain_output_amount: net_amount,
 		committed_fee: fee,
 		committed_fee_rate: offboard_feerate,
+		recovery_automatic: false,
 		progress: Progress::Start,
 	})
 }
@@ -605,7 +666,9 @@ async fn arkoor_split_offboard(
 		wallet, action, &offboard_vtxo_ids, change_vtxo_ids.iter().copied(),
 	).await?;
 
-	Ok(Progress::ArkoorRegistrationRequired { offboard_vtxo_ids, change_vtxo_ids })
+	Ok(Progress::ArkoorRegistrationRequired {
+		offboard_vtxo_ids, change_vtxo_ids, recovery: RegistrationRecovery::Unobserved,
+	})
 }
 
 /// Registers the new arkoor VTXOs (both the offboard vtxos and the change)
@@ -621,8 +684,10 @@ async fn register_arkoor_split(
 	let full_vtxos = wallet.inner.db.get_full_vtxos(&to_register).await
 		.context("failed to hydrate arkoor split vtxos").retry()?;
 
-	wallet.register_vtxo_transactions_with_server(&full_vtxos).await
-		.context("failed to register arkoor split vtxo transactions with server").retry()?;
+	bark_runtime::timeout(
+		SPLIT_REGISTRATION_TIMEOUT, wallet.register_vtxo_transactions_with_server(&full_vtxos),
+	).await.map_err(anyhow::Error::from).and_then(|result| result)
+		.map_err(|error| AdvanceError::Retry(SplitRegistrationFailed(error).into()))?;
 
 	// Registration succeeded, so the change is safe to spend now.
 	wallet.unlock_vtxos(
@@ -1031,10 +1096,10 @@ async fn get_or_create_movement(
 					.fee(action.committed_fee)
 					.consumed_vtxos(input_vtxo_ids)
 					.produced_vtxos(change)
-					.metadata([(
-						"offboard_vtxos".into(),
-						serde_json::to_value(offboard_vtxo_ids).expect("offboard_vtxos can serde"),
-					)])
+					.metadata([
+						("offboard_vtxos".into(), serde_json::to_value(offboard_vtxo_ids).expect("offboard_vtxos can serde")),
+						("send_onchain_operation_id".into(), serde_json::Value::String(action.id.clone())),
+					])
 					.sent_to([MovementDestination::bitcoin(destination, net)]),
 			).await.context("failed to create send-onchain movement").retry()
 		}
@@ -1066,4 +1131,61 @@ async fn fail_offboard_movement(
 		MovementUpdate::new().effective_balance(SignedAmount::ZERO),
 	).await.context("failed to mark offboard movement as failed").retry()?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn vtxo_id(byte: u8) -> VtxoId {
+		VtxoId::from_slice(&[byte; 36]).unwrap()
+	}
+
+	#[test]
+	fn confirmed_quote_matches_independent_of_vtxo_order() {
+		let expected = FeeEstimate::new(
+			Amount::from_sat(2_000),
+			Amount::from_sat(20),
+			Amount::from_sat(1_980),
+			vec![vtxo_id(1), vtxo_id(2)],
+		);
+		let current = FeeEstimate::new(
+			Amount::from_sat(2_000),
+			Amount::from_sat(20),
+			Amount::from_sat(1_980),
+			vec![vtxo_id(2), vtxo_id(1)],
+		);
+
+		assert!(offboard_quotes_match(&expected, &current));
+	}
+
+	#[test]
+	fn confirmed_quote_rejects_fee_change() {
+		let expected = FeeEstimate::new(
+			Amount::from_sat(2_000),
+			Amount::from_sat(20),
+			Amount::from_sat(1_980),
+			vec![vtxo_id(1)],
+		);
+		let current = FeeEstimate::new(
+			Amount::from_sat(2_000),
+			Amount::from_sat(21),
+			Amount::from_sat(1_979),
+			vec![vtxo_id(1)],
+		);
+
+		assert!(!offboard_quotes_match(&expected, &current));
+	}
+
+	#[test]
+	fn legacy_split_checkpoint_starts_with_no_registration_observation() {
+		let progress = Progress::ArkoorRegistrationRequired {
+			offboard_vtxo_ids: vec![vtxo_id(1)],
+			change_vtxo_ids: vec![vtxo_id(2)],
+			recovery: RegistrationRecovery::Unobserved,
+		};
+		let mut legacy = serde_json::to_value(&progress).unwrap();
+		legacy["ArkoorRegistrationRequired"].as_object_mut().unwrap().remove("recovery");
+		assert_eq!(serde_json::from_value::<Progress>(legacy).unwrap(), progress);
+	}
 }

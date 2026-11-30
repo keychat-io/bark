@@ -181,6 +181,24 @@ impl MovementManager {
 		Ok(id)
 	}
 
+	/// Announce an exit movement only after its atomic input admission commits.
+	pub(crate) async fn start_exit_checked(
+		&self,
+		exit: crate::persist::models::StoredExit,
+		expected_state: &crate::vtxo::VtxoState,
+		update: MovementUpdate,
+	) -> anyhow::Result<crate::persist::models::StoredExit> {
+		let (exit, created) = self.db.start_exit_checked(exit, expected_state, update).await?;
+		if created {
+			let id = exit.movement_id.expect("checked exit has a movement");
+			match self.db.get_movement_by_id(id).await {
+				Ok(movement) => self.notifications.dispatch_movement_created(movement),
+				Err(error) => log::warn!("Could not notify movement {id} after its exit committed: {error:#}"),
+			}
+		}
+		Ok(exit)
+	}
+
 	/// Similar to [MovementManager::new_guarded_movement] but it immediately calls
 	/// [MovementManager::update_movement] after creating the [Movement].
 	///
@@ -416,25 +434,27 @@ impl MovementManager {
 		&self,
 		id: MovementId,
 	) -> anyhow::Result<OwnedMutexGuard<Movement>, MovementError> {
-		if let Some(lock) = self.active_movements.read().await.get(&id).cloned() {
-			return Ok(lock.lock_owned().await);
-		}
-
-		let movement_lock = {
-			// Acquire a write lock and check if another thread already loaded the movement.
+		let cached = self.active_movements.read().await.get(&id).cloned();
+		let movement_lock = if let Some(lock) = cached {
+			lock
+		} else {
 			let mut active_guard = self.active_movements.write().await;
 			if let Some(lock) = active_guard.get(&id).cloned() {
 				lock
 			} else {
-				let lock = Arc::new(Mutex::new(
-					self.db.get_movement_by_id(id).await
-						.map_err(|e| MovementError::LoadError { id, e })?
-				));
+				let lock = Arc::new(Mutex::new(self.db.get_movement_by_id(id).await
+					.map_err(|e| MovementError::LoadError { id, e })?));
 				active_guard.insert(id, lock.clone());
 				lock
 			}
 		};
-		Ok(movement_lock.lock_owned().await)
+		let mut guard = movement_lock.lock_owned().await;
+		// Keychat's atomic round checkpoints also update movement metadata and
+		// input ownership. Reload under the existing movement lock so a cached
+		// pre-checkpoint copy cannot overwrite those durable facts.
+		*guard = self.db.get_movement_by_id(id).await
+			.map_err(|e| MovementError::LoadError { id, e })?;
+		Ok(guard)
 	}
 
 	async fn unload_movement_from_cache(&self, id: MovementId) -> anyhow::Result<(), MovementError> {

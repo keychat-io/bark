@@ -1,39 +1,81 @@
 use anyhow::Context;
-use bitcoin::{Amount, NetworkKind};
 use bitcoin::hex::DisplayHex;
-use bitcoin::secp256k1::Keypair;
+use bitcoin::secp256k1::{Keypair, PublicKey};
+use bitcoin::{Amount, NetworkKind};
 use log::{error, info, warn};
 
-use ark::{ProtocolEncoding, VtxoPolicy};
-use ark::arkoor::ArkoorDestination;
 use ark::arkoor::package::{ArkoorPackageBuilder, ArkoorPackageCosignResponse};
+use ark::arkoor::ArkoorDestination;
 use ark::vtxo::{Full, Vtxo, VtxoId};
+use ark::{ProtocolEncoding, VtxoPolicy};
 use server_rpc::{protos, ServerConnection};
 
-use crate::{VtxoDelivery, Wallet, WalletVtxo};
+use crate::actions::arkoor_send::{start_arkoor_send, ArkoorSend};
 use crate::actions::DriveMode;
-use crate::actions::arkoor_send::{ArkoorSend, start_arkoor_send};
+use crate::{VtxoDelivery, Wallet, WalletVtxo};
 use crate::movement::MovementId;
 
 /// The result of creating an arkoor transaction
 pub struct ArkoorCreateResult {
-	pub inputs: Vec<VtxoId>,
-	pub created: Vec<Vtxo<Full>>,
-	pub change: Vec<Vtxo<Full>>,
+    pub inputs: Vec<VtxoId>,
+    pub created: Vec<Vtxo<Full>>,
+    pub change: Vec<Vtxo<Full>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ArkoorAddressError {
-	#[error("Ark address is for different network")]
-	NetworkMismatch,
-	#[error("Ark address is for different server")]
-	ServerMismatch,
-	#[error("VTXO policy in address cannot be used for arkoor payment: {0:?}")]
-	PolicyNotSupported(VtxoPolicy),
-	#[error("Unknown delivery mechanism: {0}")]
-	UnknownDeliveryMechanism(String),
-	#[error("Other error: {0}")]
-	Other(String),
+    #[error("Ark address is for different network")]
+    NetworkMismatch,
+    #[error("Ark address is for different server")]
+    ServerMismatch,
+    #[error("VTXO policy in address cannot be used for arkoor payment: {0:?}")]
+    PolicyNotSupported(VtxoPolicy),
+    #[error("No VTXO delivery mechanism provided in address")]
+    NoDeliveryMechanism,
+    #[error("Unknown delivery mechanism: {0}")]
+    UnknownDeliveryMechanism(String),
+    #[error("Other error: {0}")]
+    Other(String),
+}
+
+/// Validate an address against identity already persisted by this wallet.
+/// This deliberately has no live-server fallback: callers use it to decide
+/// local transfer eligibility, while connectivity is checked by submission.
+fn validate_arkoor_address_locally(
+    address: &ark::Address,
+    network: bitcoin::Network,
+    server_pubkey: Option<PublicKey>,
+) -> Result<(), ArkoorAddressError> {
+    let server_pubkey = server_pubkey.ok_or_else(|| {
+        ArkoorAddressError::Other("Ark server identity is not pinned locally".to_string())
+    })?;
+
+    let network_kind = NetworkKind::from(network);
+    if address.is_testnet() == network_kind.is_mainnet() {
+        return Err(ArkoorAddressError::NetworkMismatch);
+    }
+
+    if !address.ark_id().is_for_server(server_pubkey) {
+        return Err(ArkoorAddressError::ServerMismatch);
+    }
+
+    // Not all policies are supported for sending arkoor
+    match address.policy() {
+        VtxoPolicy::Pubkey(_) => {}
+        VtxoPolicy::ServerHtlcRecv_v0(_)
+        | VtxoPolicy::ServerHtlcSend_v0(_)
+        | VtxoPolicy::ServerHtlcRecv(_)
+        | VtxoPolicy::ServerHtlcSend(_) => {
+            return Err(ArkoorAddressError::PolicyNotSupported(
+                address.policy().clone(),
+            ));
+        }
+    }
+
+    if address.delivery().is_empty() {
+        return Err(ArkoorAddressError::NoDeliveryMechanism);
+    }
+    check_delivery(address.delivery())
 }
 
 /// Split a change amount into the piece amounts of the change destinations.
@@ -76,11 +118,11 @@ pub(crate) fn resolve_change_pieces(
 
 /// Outcome of one [`post_arkoor_to_mailboxes`] pass.
 pub(crate) enum DeliveryOutcome {
-	/// At least one mailbox accepted the post.
-	AnySucceeded,
-	/// No mailbox accepted the post. `summary` describes why and is meant to
-	/// be captured in a caller's park error for observability.
-	AllFailed { summary: String },
+    /// At least one mailbox accepted the post.
+    AnySucceeded,
+    /// No mailbox accepted the post. `summary` describes why and is meant to
+    /// be captured in a caller's park error for observability.
+    AllFailed { summary: String },
 }
 
 /// Posts `vtxos` to every [`VtxoDelivery::ServerMailbox`] method found in
@@ -90,41 +132,47 @@ pub(crate) enum DeliveryOutcome {
 /// Any-success semantics: one accepted post is enough, since the recipient
 /// only needs the signed chain to arrive once.
 pub(crate) async fn post_arkoor_to_mailboxes(
-	srv: &mut ServerConnection,
-	delivery: &[VtxoDelivery],
-	vtxos: impl IntoIterator<Item = impl AsRef<Vtxo<Full>>>,
+    srv: &mut ServerConnection,
+    delivery: &[VtxoDelivery],
+    vtxos: impl IntoIterator<Item = impl AsRef<Vtxo<Full>>>,
 ) -> DeliveryOutcome {
-	let serialized = vtxos.into_iter()
-		.map(|v| v.as_ref().serialize().to_vec())
-		.collect::<Vec<_>>();
+    let serialized = vtxos
+        .into_iter()
+        .map(|v| v.as_ref().serialize().to_vec())
+        .collect::<Vec<_>>();
 
-	let mut any_succeeded = false;
-	let mut failures: Vec<String> = Vec::new();
-	for method in delivery {
-		let VtxoDelivery::ServerMailbox { blinded_id } = method else { continue };
-		let req = protos::mailbox_server::PostArkoorMessageRequest {
-			blinded_id: blinded_id.as_ref().to_vec(),
-			vtxos: serialized.clone(),
-		};
-		match srv.mailbox_client.post_arkoor_message(req).await {
-			Ok(_) => any_succeeded = true,
-			Err(e) => {
-				let reason = format!("{:#}", e);
-				error!("failed to post arkoor vtxos to mailbox: {}", reason);
-				failures.push(reason);
-			},
-		}
-	}
+    let mut any_succeeded = false;
+    let mut failures: Vec<String> = Vec::new();
+    for method in delivery {
+        let VtxoDelivery::ServerMailbox { blinded_id } = method else {
+            continue;
+        };
+        let req = protos::mailbox_server::PostArkoorMessageRequest {
+            blinded_id: blinded_id.as_ref().to_vec(),
+            vtxos: serialized.clone(),
+        };
+        match srv.mailbox_client.post_arkoor_message(req).await {
+            Ok(_) => any_succeeded = true,
+            Err(e) => {
+                let reason = format!("{:#}", e);
+                error!("failed to post arkoor vtxos to mailbox: {}", reason);
+                failures.push(reason);
+            }
+        }
+    }
 
-	if any_succeeded {
-		return DeliveryOutcome::AnySucceeded;
-	}
-	let summary = if failures.is_empty() {
-		"no mailbox delivery mechanism configured on destination".to_string()
-	} else {
-		format!("no delivery mechanism accepted the arkoor vtxos: {}", failures.join("; "))
-	};
-	DeliveryOutcome::AllFailed { summary }
+    if any_succeeded {
+        return DeliveryOutcome::AnySucceeded;
+    }
+    let summary = if failures.is_empty() {
+        "no mailbox delivery mechanism configured on destination".to_string()
+    } else {
+        format!(
+            "no delivery mechanism accepted the arkoor vtxos: {}",
+            failures.join("; ")
+        )
+    };
+    DeliveryOutcome::AllFailed { summary }
 }
 
 /// Checks that the address lists a useable delivery mechanism.
@@ -161,33 +209,9 @@ impl Wallet {
 	/// will be returned if the given [ark::Address] belongs to a different server (see
 	/// [ark::address::ArkId]).
 	pub async fn validate_arkoor_address(&self, address: &ark::Address) -> Result<(), ArkoorAddressError> {
-		let network = self.network().await
+		let properties = self.properties().await
 			.map_err(|e| ArkoorAddressError::Other(e.to_string()))?;
-		let (_, ark_info) = self.require_server().await
-			.map_err(|e| ArkoorAddressError::Other(e.to_string()))?;
-
-		let network_kind = NetworkKind::from(network);
-		if address.is_testnet() == network_kind.is_mainnet() {
-			return Err(ArkoorAddressError::NetworkMismatch);
-		}
-
-		if !address.ark_id().is_for_server(ark_info.server_pubkey) {
-			return Err(ArkoorAddressError::ServerMismatch);
-		}
-
-		// Not all policies are supported for sending arkoor
-		match address.policy() {
-			VtxoPolicy::Pubkey(_) => {},
-			VtxoPolicy::ServerHtlcRecv_v0(_) | VtxoPolicy::ServerHtlcSend_v0(_)
-				| VtxoPolicy::ServerHtlcRecv(_) | VtxoPolicy::ServerHtlcSend(_) =>
-			{
-				return Err(ArkoorAddressError::PolicyNotSupported(address.policy().clone()));
-			}
-		}
-
-		check_delivery(address.delivery())?;
-
-		Ok(())
+		validate_arkoor_address_locally(address, properties.network, properties.server_pubkey)
 	}
 
 	/// Build, cosign and split an arkoor package using a caller-provided
@@ -414,4 +438,62 @@ mod test {
 			}
 		}
 	}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use bitcoin::Network;
+
+    use super::*;
+
+    const MAINNET_ADDRESS: &str = "ark1pwh9vsmezqqpharv69q4z8m6x364d5m5prnmcalcalq9pdmzw0y7mpveck4pcfhezqypczkrrj3lkx5ue4qrf4jc7ztpt9htdttmh2judhqnu7aue8p0y9mqkr4cf5";
+    const SERVER_PUBKEY: &str =
+        "02037188bdd7579a0cd0b22a51110986df1ea08e30192658fe0e219590e4a723d3";
+    const OTHER_SERVER_PUBKEY: &str =
+        "03d2e3205d9fd8fb2d441e9c3aa5e28ac895f7aae68c209ae918e2750861e8ffc1";
+    const USER_PUBKEY: &str = "035c4def84a9883afe60ef72b37aaf8038dd74ed3d0ab1a1f30610acccd68d1cdd";
+
+    #[test]
+    fn validate_arkoor_address_uses_pinned_local_network_and_server() {
+        let address = ark::Address::from_str(MAINNET_ADDRESS).expect("valid Ark address");
+        let server_pubkey = PublicKey::from_str(SERVER_PUBKEY).expect("valid server pubkey");
+        let other_server_pubkey =
+            PublicKey::from_str(OTHER_SERVER_PUBKEY).expect("valid alternate server pubkey");
+
+        assert_eq!(
+            validate_arkoor_address_locally(&address, Network::Bitcoin, Some(server_pubkey)),
+            Ok(()),
+        );
+        assert_eq!(
+            validate_arkoor_address_locally(&address, Network::Signet, Some(server_pubkey)),
+            Err(ArkoorAddressError::NetworkMismatch),
+        );
+        assert_eq!(
+            validate_arkoor_address_locally(&address, Network::Bitcoin, Some(other_server_pubkey),),
+            Err(ArkoorAddressError::ServerMismatch),
+        );
+        assert!(matches!(
+            validate_arkoor_address_locally(&address, Network::Bitcoin, None),
+            Err(ArkoorAddressError::Other(_)),
+        ));
+    }
+
+    #[test]
+    fn validate_arkoor_address_rejects_missing_delivery_locally() {
+        let server_pubkey = PublicKey::from_str(SERVER_PUBKEY).expect("valid server pubkey");
+        let user_pubkey = PublicKey::from_str(USER_PUBKEY).expect("valid user pubkey");
+        let address = ark::Address::new(
+            false,
+            server_pubkey,
+            VtxoPolicy::new_pubkey(user_pubkey),
+            vec![],
+        );
+
+        assert_eq!(
+            validate_arkoor_address_locally(&address, Network::Bitcoin, Some(server_pubkey)),
+            Err(ArkoorAddressError::NoDeliveryMechanism),
+        );
+    }
 }

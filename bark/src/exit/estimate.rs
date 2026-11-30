@@ -38,16 +38,18 @@ pub const DEFAULT_BROADCAST_FEE_MARGIN: f64 = 1.2;
 /// `exit_broadcast_fee` is paid now from confirmed onchain funds; `claim_fee` is paid later
 /// out of the recovered value. Use [ExitFeeEstimate::total] for the sum. See `fee_rate` for how
 /// each leg is priced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitFeeEstimate {
 	/// The total fees required to broadcast every not-yet-confirmed exit transaction, including
 	/// the fee margin — deliberately above `fee_rate × weight`.
 	///
 	/// The onchain balance to fund the exit with at the chosen margin; the unscaled fee is the
 	/// floor below which the exit cannot complete.
+	#[serde(with = "bitcoin::amount::serde::as_sat")]
 	pub exit_broadcast_fee: Amount,
 	/// Fee for transaction that drains the exit outputs. It is substracted from
 	/// the exited VTXO amount.
+	#[serde(with = "bitcoin::amount::serde::as_sat")]
 	pub claim_fee: Amount,
 	/// The fee rate used to price the exit-broadcast (CPFP) leg, before the fee margin. Unless an
 	/// explicit fee rate was supplied, the claim leg is priced separately at the chain's `regular`
@@ -55,6 +57,8 @@ pub struct ExitFeeEstimate {
 	pub fee_rate: FeeRate,
 	/// The number of exit transactions that still need to be broadcast and CPFP-bumped.
 	pub txs_to_broadcast: usize,
+	/// Confirmed-UTXO simulation completed. Only the funding estimator establishes this.
+	pub fundable: bool,
 }
 
 impl ExitFeeEstimate {
@@ -150,7 +154,55 @@ impl Exit {
 			claim_fee,
 			fee_rate: broadcast_fee_rate,
 			txs_to_broadcast,
+			fundable: false,
 		})
+	}
+
+	/// Keychat's existing readiness contract: simulate the actual BDK CPFP walk
+	/// without mutating the live wallet. Parent discovery and RBF pricing are shared
+	/// with the upstream estimator and broadcaster. No implicit fee margin applies.
+	pub async fn estimate_emergency_exit_fee_with_funding(
+		&self, vtxos: &[VtxoId], wallet: &Wallet,
+		fee_rate: Option<FeeRate>, destination: Option<Address>,
+	) -> anyhow::Result<ExitFeeEstimate, ExitError> {
+		let (broadcast_rate, claim_rate) = match fee_rate {
+			Some(rate) => (rate, rate),
+			None => (self.default_exit_fee_rate().await, wallet.chain().fee_rates().await.regular),
+		};
+		let exits = self.collect_unconfirmed_exit_parents(vtxos).await?;
+		let mut parents = Vec::new();
+		let mut full_vtxos = Vec::with_capacity(exits.len());
+		for exit in exits {
+			for (parent, child) in exit.parents {
+				if let Some(fees) = child.required_cpfp_fees(broadcast_rate) {
+					parents.push((parent, fees));
+				}
+			}
+			full_vtxos.push(exit.vtxo);
+		}
+		let txs_to_broadcast = parents.len();
+		let (children, fundable) = match wallet.onchain() {
+			Some(onchain) => {
+				let walk = onchain.read().await.estimate_p2a_cpfp_walk(&parents)
+					.map_err(|e| ExitError::InternalError { error: e.to_string() })?;
+				(walk.children, walk.shortfall.is_none())
+			},
+			None => (vec![], parents.is_empty()),
+		};
+		let mut exit_broadcast_fee = Amount::ZERO;
+		for fee in children.iter().map(|(_, fee)| *fee).chain(
+			parents.iter().skip(children.len()).map(|(parent, fees)|
+				fees.package_fee(parent.weight(), canonical_cpfp_child_weight()))
+		) {
+			exit_broadcast_fee = exit_broadcast_fee.checked_add(fee)
+				.filter(|total| *total <= Amount::MAX_MONEY)
+				.ok_or_else(|| ExitError::InternalError { error: "exit broadcast fee overflow".into() })?;
+		}
+		let claim_fee = self.estimate_claim_fee(&full_vtxos, wallet, claim_rate, destination).await?;
+		if exit_broadcast_fee.checked_add(claim_fee).is_none_or(|total| total > Amount::MAX_MONEY) {
+			return Err(ExitError::InternalError { error: "exit fee total overflow".into() });
+		}
+		Ok(ExitFeeEstimate { exit_broadcast_fee, claim_fee, fee_rate: broadcast_rate, txs_to_broadcast, fundable })
 	}
 
 	/// Builds the batched drain transaction for the given VTXOs and returns `fee_rate * weight`.

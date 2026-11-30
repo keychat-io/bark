@@ -116,8 +116,10 @@ impl Wallet {
 		vtxos: impl IntoIterator<Item = impl VtxoRef>,
 		holder: Option<VtxoLockHolder>,
 	) -> anyhow::Result<()> {
+		let ids = vtxos.into_iter().map(|v| v.vtxo_id()).collect::<Vec<_>>();
+		self.check_round_input_reservations(&ids, holder.as_ref()).await?;
 		self.set_vtxo_states(
-			vtxos, &VtxoState::Locked { holder }, &[VtxoStateKind::Spendable],
+			ids, &VtxoState::Locked { holder }, &[VtxoStateKind::Spendable],
 		).await
 	}
 

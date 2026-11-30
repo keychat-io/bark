@@ -42,4 +42,4 @@ This guide puts focus on how to use the Rust-API and assumes
 some basic familiarity with the Ark protocol. We refer to the
 [protocol docs](http://docs.second.tech/ark-protocol) for an introduction.
 
-For setup and usage instructions, see the [Getting Started guide](https://docs.second.tech/getting-started/) or look at our [Rust API docs](https://docs.rs/bark-wallet)? 
+For setup and usage instructions, see the [Getting Started guide](https://docs.second.tech/getting-started/) or look at our [Rust API docs](https://docs.rs/bark-wallet)?

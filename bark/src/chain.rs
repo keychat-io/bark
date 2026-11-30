@@ -12,16 +12,21 @@ use std::time::Duration;
 
 use anyhow::Context;
 use bark_runtime::Instant;
+#[cfg(feature = "bitcoind-rpc")]
 use bdk_core::{BlockId, CheckPoint};
 use bdk_esplora::esplora_client;
 use bitcoin::constants::genesis_block;
 use bitcoin::{
 	Amount, Block, BlockHash, FeeRate, Network, OutPoint, Transaction, Txid, Weight,
 };
-use log::{debug, info, warn};
+#[cfg(feature = "bitcoind-rpc")]
+use log::{debug, info};
+use log::warn;
 use tokio::sync::RwLock;
 
-use bitcoin_ext::{BlockDelta, BlockHeight, BlockRef, FeeRateExt, TxStatus};
+#[cfg(feature = "bitcoind-rpc")]
+use bitcoin_ext::BlockDelta;
+use bitcoin_ext::{BlockHeight, BlockRef, FeeRateExt, TxStatus};
 use bitcoin_ext::rpc;
 #[cfg(feature = "bitcoind-rpc")]
 use bitcoin_ext::rpc::{
@@ -97,6 +102,12 @@ const TIP_CACHE_TTL: Duration = Duration::from_secs(1);
 /// Fee estimates change on the scale of minutes, so refreshing more often
 /// than this buys nothing while costing one HTTP round trip per sync tick.
 const FEE_RATES_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Provenance marker for an Esplora failure during wallet initialization.
+/// Embedders must inspect this type rather than remote error text.
+#[derive(Debug, thiserror::Error)]
+#[error("Esplora initialization failed")]
+pub struct EsploraUnavailable;
 
 #[cfg(feature = "bitcoind-rpc")]
 const MIN_BITCOIND_VERSION: usize = 290000;
@@ -207,13 +218,18 @@ impl ChainSourceClient {
 /// let network = Network::Bitcoin;
 /// let fallback_fee = FeeRate::from_sat_per_vb(5);
 /// #[cfg(feature = "socks5-proxy")]
-/// let socks5 = Some("socks5h://127.0.0.1:9050");
-///
-/// let instance = ChainSource::new(spec, network, fallback_fee, socks5).await.unwrap();
+/// let instance = ChainSource::new(
+///     spec,
+///     network,
+///     fallback_fee,
+///     Some("socks5h://127.0.0.1:9050"),
+/// ).await.unwrap();
+/// #[cfg(not(feature = "socks5-proxy"))]
+/// let instance = ChainSource::new(spec, network, fallback_fee).await.unwrap();
 /// # }
 /// ```
 pub struct ChainSource {
-	inner: ChainSourceClient,
+	inner: std::sync::RwLock<Arc<ChainSourceClient>>,
 	network: Network,
 	/// The ZMQ endpoint of the bitcoind backend, if one was configured.
 	zmq_endpoint: Option<String>,
@@ -233,7 +249,7 @@ impl ChainSource {
 	/// This is the first version for which 0 fee-anchors are considered standard
 	pub async fn require_version(&self) -> anyhow::Result<()> {
 		#[cfg(feature = "bitcoind-rpc")]
-		if let ChainSourceClient::Bitcoind { rpc, .. } = self.inner() {
+		if let ChainSourceClient::Bitcoind { rpc, .. } = self.inner().as_ref() {
 			#[derive(Debug, serde::Deserialize)]
 			struct NetworkInfo { version: usize }
 			let info: NetworkInfo = rpc.call_raw("getnetworkinfo", &[]).await?;
@@ -245,8 +261,24 @@ impl ChainSource {
 		Ok(())
 	}
 
-	pub(crate) fn inner(&self) -> &ChainSourceClient {
-		&self.inner
+	pub(crate) fn inner(&self) -> Arc<ChainSourceClient> {
+		self.inner.read().expect("chain backend").clone()
+	}
+
+	/// Replace a verified Esplora backend without replacing the shared source
+	/// held by existing wallets. In-flight requests retain their original client.
+	pub async fn replace_esplora_backend(&self, replacement: Self) -> anyhow::Result<()> {
+		anyhow::ensure!(replacement.network == self.network, "chain backend network mismatch");
+		let next = replacement.inner();
+		anyhow::ensure!(matches!(next.as_ref(), ChainSourceClient::Esplora(_)), "replacement must be Esplora");
+		{
+			let mut current = self.inner.write().expect("chain backend");
+			anyhow::ensure!(matches!(current.as_ref(), ChainSourceClient::Esplora(_)), "current backend must be Esplora");
+			*current = next;
+		}
+		*self.fee_rates_fetched_at.write().await = None;
+		self.invalidate_tip_cache().await;
+		Ok(())
 	}
 
 	/// Builds a chain source pointed at an unroutable address, for tests exercising paths that
@@ -261,7 +293,7 @@ impl ChainSource {
 		);
 		let fee = FeeRate::BROADCAST_MIN;
 		Self {
-			inner,
+			inner: std::sync::RwLock::new(Arc::new(inner)),
 			network,
 			zmq_endpoint: None,
 			fee_rates: RwLock::new(FeeRates { fast: fee, regular: fee, slow: fee }),
@@ -354,9 +386,9 @@ impl ChainSource {
 				// the esplora client doesn't deal well with trailing slash in url
 				let url = url.strip_suffix("/").unwrap_or(&url);
 				#[cfg(feature = "socks5-proxy")]
-				let mut builder = esplora_client::Builder::new(url);
+				let mut builder = esplora_client::Builder::new(url).timeout(10);
 				#[cfg(not(feature = "socks5-proxy"))]
-				let builder = esplora_client::Builder::new(url);
+				let builder = esplora_client::Builder::new(url).timeout(10);
 				#[cfg(feature = "socks5-proxy")]
 				if let Some(proxy) = proxy {
 					builder = builder.proxy(proxy);
@@ -366,13 +398,21 @@ impl ChainSource {
 			}), None),
 		};
 
-		inner.check_network(network).await?;
+		match &inner {
+			ChainSourceClient::Esplora(_) => {
+				tokio::time::timeout(Duration::from_secs(10), inner.check_network(network))
+					.await.context(EsploraUnavailable)?
+					.context(EsploraUnavailable)?;
+			},
+			#[cfg(feature = "bitcoind-rpc")]
+			_ => inner.check_network(network).await?,
+		}
 
 		let fee = fallback_fee.unwrap_or(FeeRate::BROADCAST_MIN);
 		let fee_rates = RwLock::new(FeeRates { fast: fee, regular: fee, slow: fee });
 
 		Ok(Self {
-			inner,
+			inner: std::sync::RwLock::new(Arc::new(inner)),
 			network,
 			zmq_endpoint,
 			fee_rates,
@@ -382,7 +422,7 @@ impl ChainSource {
 	}
 
 	async fn fetch_fee_rates(&self) -> anyhow::Result<FeeRates> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				let get_fee_rate = async |target: u16| -> anyhow::Result<FeeRate> {
@@ -402,7 +442,7 @@ impl ChainSource {
 				};
 				Ok(FeeRates {
 					fast: get_fee_rate(FEE_RATE_TARGET_CONF_FAST).await?,
-					regular: get_fee_rate(FEE_RATE_TARGET_CONF_REGULAR).await.expect("should exist"),
+					regular: get_fee_rate(FEE_RATE_TARGET_CONF_REGULAR).await?,
 					slow: get_fee_rate(FEE_RATE_TARGET_CONF_SLOW).await.expect("should exist"),
 				})
 			},
@@ -434,7 +474,7 @@ impl ChainSource {
 	}
 
 	async fn fetch_tip(&self) -> anyhow::Result<BlockHeight> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				Ok(BlockHeight::new(rpc.get_block_count().await? as u32))
@@ -476,8 +516,14 @@ impl ChainSource {
 	/// in tests that fabricate chain changes faster than the TTL so the
 	/// next observation is deterministic without sleeping.
 	pub async fn invalidate_caches(&self) {
-		*self.tip_cache.write().await = None;
+		self.invalidate_tip_cache().await;
 		*self.fee_rates_fetched_at.write().await = None;
+	}
+
+	/// Refresh expiry-dependent operation quotes without invalidating the independent
+	/// chain fee cache. Offboard uses the server's fee rate, not this chain estimator.
+	pub async fn invalidate_tip_cache(&self) {
+		*self.tip_cache.write().await = None;
 	}
 
 	/// The current tip, always round-tripping the backend instead of serving
@@ -504,7 +550,7 @@ impl ChainSource {
 	}
 
 	pub async fn block_ref(&self, height: BlockHeight) -> anyhow::Result<BlockRef> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				let hash = rpc.get_block_hash(height.into()).await?;
@@ -517,8 +563,17 @@ impl ChainSource {
 		}
 	}
 
+	/// Confirmation time from the block header without downloading the full block.
+	pub async fn block_time(&self, hash: BlockHash) -> anyhow::Result<u64> {
+		match self.inner().as_ref() {
+			#[cfg(feature = "bitcoind-rpc")]
+			ChainSourceClient::Bitcoind { rpc, .. } => Ok(rpc.get_block_header(&hash).await?.time as u64),
+			ChainSourceClient::Esplora(client) => Ok(client.get_header_by_hash(&hash).await?.time as u64),
+		}
+	}
+
 	pub async fn block(&self, hash: BlockHash) -> anyhow::Result<Option<Block>> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				match rpc.get_block(&hash).await {
@@ -540,7 +595,7 @@ impl ChainSource {
 
 		// TODO: Determine if any line of descendant transactions increase the effective fee rate
 		//		 of the target txid.
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				let entry: rpc::MempoolEntryAncestors = rpc.call_raw(
@@ -606,11 +661,30 @@ impl ChainSource {
 	pub async fn txs_spending_inputs<T: IntoIterator<Item = OutPoint>>(
 		&self,
 		outpoints: T,
-		#[cfg_attr(not(feature = "bitcoind-rpc"), allow(unused_variables))]
 		block_scan_start: BlockHeight,
 	) -> anyhow::Result<TxsSpendingInputsResult> {
+		self.scan_spending_inputs(outpoints, block_scan_start, false).await
+	}
+
+	/// The caller has already established that every input has a confirmed spend.
+	/// Only bitcoind's bounded block scan may omit a known spender.
+	pub(crate) async fn scan_confirmed_spends(
+		&self,
+		outpoints: impl IntoIterator<Item = OutPoint>,
+		block_scan_start: BlockHeight,
+	) -> anyhow::Result<TxsSpendingInputsResult> {
+		self.scan_spending_inputs(outpoints, block_scan_start, true).await
+	}
+
+	async fn scan_spending_inputs(
+		&self,
+		outpoints: impl IntoIterator<Item = OutPoint>,
+		#[cfg_attr(not(feature = "bitcoind-rpc"), allow(unused_variables))]
+		block_scan_start: BlockHeight,
+		require_known_spender: bool,
+	) -> anyhow::Result<TxsSpendingInputsResult> {
 		let mut res = TxsSpendingInputsResult::new();
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { sync, .. } => {
 				// We must offset the height to account for the fact we iterate using next_block()
@@ -683,23 +757,21 @@ impl ChainSource {
 				for outpoint in outpoints {
 					let output_status = client.get_output_status(&outpoint.txid, outpoint.vout.into()).await?;
 
-					if let Some(output_status) = output_status {
-						if output_status.spent {
-							let tx_status = {
-								let status = output_status.status.expect("Status should be valid if an outpoint is spent");
-								if status.confirmed {
-									TxStatus::Confirmed(BlockRef {
-										height: status.block_height.expect("Confirmed transaction missing block_height").into(),
-										hash: status.block_hash.expect("Confirmed transaction missing block_hash"),
-									})
-								} else {
-									TxStatus::Mempool
-								}
-							};
-							let txid = output_status.txid.expect("Txid should be valid if an outpoint is spent");
-							res.add(outpoint, txid, tx_status);
-						}
-					}
+					let Some(output_status) = output_status.filter(|status| status.spent) else {
+						anyhow::ensure!(!require_known_spender, "Esplora no longer reports a spend for {outpoint}");
+						continue;
+					};
+					let status = output_status.status.context("Esplora spent output missing spender status")?;
+					let tx_status = if status.confirmed {
+						TxStatus::Confirmed(BlockRef {
+							height: status.block_height.context("Esplora confirmed spender missing block height")?.into(),
+							hash: status.block_hash.context("Esplora confirmed spender missing block hash")?,
+						})
+					} else {
+						TxStatus::Mempool
+					};
+					let txid = output_status.txid.context("Esplora spent output missing spender txid")?;
+					res.add(outpoint, txid, tx_status);
 				}
 			},
 		}
@@ -708,7 +780,7 @@ impl ChainSource {
 	}
 
 	pub async fn broadcast_tx(&self, tx: &Transaction) -> anyhow::Result<()> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				match rpc.send_raw_transaction(tx, None).await {
@@ -728,7 +800,7 @@ impl ChainSource {
 		let package_order = txs.iter()
 			.map(|t| t.borrow().compute_txid())
 			.collect::<Vec<_>>();
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				let hexes: Vec<String> = txs.iter()
@@ -765,7 +837,7 @@ impl ChainSource {
 	}
 
 	pub async fn get_tx(&self, txid: &Txid) -> anyhow::Result<Option<Transaction>> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				match rpc.get_raw_transaction_verbosity_zero(txid).await {
@@ -787,17 +859,18 @@ impl ChainSource {
 
 	/// Returns the status of the given transaction, including the block height if it is confirmed
 	pub async fn tx_status(&self, txid: Txid) -> anyhow::Result<TxStatus> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => Ok(bitcoind_tx_status(rpc, txid).await?),
 			ChainSourceClient::Esplora(esplora) => {
 				match esplora.get_tx_info(&txid).await? {
-					Some(info) => match (info.status.block_height, info.status.block_hash) {
-						(Some(block_height), Some(block_hash)) => Ok(TxStatus::Confirmed(BlockRef {
+					Some(info) => match (info.status.confirmed, info.status.block_height, info.status.block_hash) {
+						(true, Some(block_height), Some(block_hash)) => Ok(TxStatus::Confirmed(BlockRef {
 							height: block_height.into(),
 							hash: block_hash,
 						} )),
-						_ => Ok(TxStatus::Mempool),
+						(false, None, None) => Ok(TxStatus::Mempool),
+						_ => bail!("inconsistent Esplora transaction status"),
 					},
 					None => Ok(TxStatus::NotFound),
 				}
@@ -807,7 +880,7 @@ impl ChainSource {
 
 	#[allow(unused)]
 	pub async fn txout_value(&self, outpoint: &OutPoint) -> anyhow::Result<Amount> {
-		let tx = match self.inner() {
+		let tx = match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				rpc.get_raw_transaction_verbosity_zero(&outpoint.txid).await
@@ -832,7 +905,7 @@ impl ChainSource {
 	/// reads the confirmed utxo set, so it cannot tell an output spent on-chain
 	/// apart from one whose transaction has yet to be mined.
 	pub async fn outpoint_spent_confirmed(&self, outpoint: OutPoint) -> anyhow::Result<bool> {
-		match self.inner() {
+		match self.inner().as_ref() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				// `include_mempool: false` keeps a mempool-only spend out of the
@@ -850,6 +923,52 @@ impl ChainSource {
 				}))
 			},
 		}
+	}
+
+	/// Require positive evidence that the output is confirmed and unspent in
+	/// both the chain and the source's mempool view.
+	pub async fn confirmed_output_unspent(&self, outpoint: OutPoint) -> anyhow::Result<bool> {
+		match self.inner().as_ref() {
+			#[cfg(feature = "bitcoind-rpc")]
+			ChainSourceClient::Bitcoind { rpc, .. } => {
+				Ok(rpc.try_get_tx_out(outpoint, false).await?.is_some()
+					&& rpc.try_get_tx_out(outpoint, true).await?.is_some())
+			},
+			ChainSourceClient::Esplora(client) => {
+				if !matches!(self.tx_status(outpoint.txid).await?, TxStatus::Confirmed(_)) {
+					return Ok(false);
+				}
+				let status = client.get_output_status(&outpoint.txid, outpoint.vout.into()).await?
+					.context("missing outspend status for confirmed output")?;
+				Ok(!status.spent && status.txid.is_none() && status.status.is_none() && status.vin.is_none())
+			},
+		}
+	}
+
+	/// Check that a known mempool transaction has no spent outputs. Missing
+	/// Esplora data cannot establish that it is safe to replace the transaction.
+	pub async fn mempool_outputs_unspent(&self, tx: &Transaction) -> anyhow::Result<bool> {
+		let txid = tx.compute_txid();
+		for vout in 0..tx.output.len() {
+			let unspent = match self.inner().as_ref() {
+				#[cfg(feature = "bitcoind-rpc")]
+				ChainSourceClient::Bitcoind { rpc, .. } => {
+					rpc.try_get_tx_out(OutPoint::new(txid, vout as u32), true).await?.is_some()
+				},
+				ChainSourceClient::Esplora(client) => {
+					!client.get_output_status(&txid, vout as u64).await?
+						.context("missing mempool output status")?.spent
+				},
+			};
+			if !unspent {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
+	pub async fn fresh_regular_fee_rate(&self) -> anyhow::Result<FeeRate> {
+		Ok(self.fetch_fee_rates().await?.regular)
 	}
 
 	/// Gets the current fee rates from the chain source, falling back to user-specified values if
@@ -1106,6 +1225,70 @@ fn classify_submit_package_errors<'a>(
 mod test {
 	use super::*;
 	use std::str::FromStr;
+
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn force_exit_scan_retries_a_failed_status_at_the_same_tip() {
+		use ark::test_util::VTXO_VECTORS;
+		use crate::Wallet;
+		use crate::vtxo::VtxoState;
+
+		let (wallet, _conn) = Wallet::offline_for_test().await;
+		wallet.chain().record_observed_tip(BlockRef {
+			height: BlockHeight::new(100),
+			hash: genesis_block(Network::Regtest).block_hash(),
+		}).await;
+		wallet.store_vtxos([&VTXO_VECTORS.board_vtxo], &VtxoState::Spendable).await.unwrap();
+
+		for _ in 0..2 {
+			let error = wallet.sync_force_exited_vtxos().await.unwrap_err();
+			assert!(format!("{error:#}").contains("failed to check on-chain exit status"));
+		}
+	}
+
+	#[tokio::test]
+	async fn shared_backend_replacement_preserves_existing_source_owners_and_inflight_snapshot() {
+		let source=Arc::new(ChainSource::offline_for_test(Network::Regtest));
+		let other_wallet_source=source.clone();
+		let in_flight=source.inner();
+		*source.fee_rates_fetched_at.write().await=Some(Instant::now());
+		source.replace_esplora_backend(ChainSource::offline_for_test(Network::Regtest)).await.unwrap();
+		assert!(Arc::ptr_eq(&source,&other_wallet_source));
+		assert!(Arc::ptr_eq(&source.inner(),&other_wallet_source.inner()));
+		assert!(!Arc::ptr_eq(&in_flight,&source.inner()));
+		assert!(source.fee_rates_fetched_at.read().await.is_none());
+		let current=source.inner();
+		assert!(source.replace_esplora_backend(ChainSource::offline_for_test(Network::Bitcoin)).await.is_err());
+		assert!(Arc::ptr_eq(&current,&source.inner()));
+	}
+
+	#[tokio::test]
+	async fn tip_invalidation_preserves_successful_fee_cache_but_expired_rates_fail_closed() {
+		// No server is running here. A fresh cached quote must not contact it,
+		// while a cold or expired cache must report the unavailable backend.
+		let rate = FeeRate::from_sat_per_vb(7).unwrap();
+		let chain = ChainSource {
+			inner: std::sync::RwLock::new(Arc::new(ChainSourceClient::Esplora(esplora_client::Builder::new("http://127.0.0.1:1")
+				.build_async_with_sleeper::<BarkSleeper>().unwrap()))),
+			network: Network::Regtest,
+			zmq_endpoint: None,
+			fee_rates: RwLock::new(FeeRates { fast: rate, regular: rate, slow: rate }),
+			fee_rates_fetched_at: RwLock::new(Some(Instant::now())),
+			tip_cache: RwLock::new(Some((BlockRef { height: 100.into(),
+				hash: bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash() }, Instant::now()))),
+		};
+		chain.invalidate_tip_cache().await;
+		assert!(chain.tip_cache.read().await.is_none());
+		assert!(chain.fee_rates_fetched_at.read().await.is_some());
+		chain.update_fee_rates(None).await.unwrap();
+		assert_eq!(chain.fee_rates().await.fast, rate);
+		*chain.fee_rates_fetched_at.write().await = Some(Instant::now() - FEE_RATES_CACHE_TTL);
+		assert!(chain.update_fee_rates(None).await.is_err());
+		chain.invalidate_caches().await;
+		assert!(chain.update_fee_rates(None).await.is_err());
+		chain.update_fee_rates(Some(rate)).await.unwrap();
+		assert!(chain.fee_rates_fetched_at.read().await.is_none(), "fallback must not claim a fresh fetch");
+	}
 
 	#[test]
 	fn classify_package_errors_attributes_root_cause_in_package_order() {

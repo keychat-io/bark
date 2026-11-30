@@ -188,7 +188,8 @@ CREATE TABLE bark_settled_lightning_receive (
 				invoice      TEXT NOT NULL,
 				amount_sat   INTEGER NOT NULL,
 				settled_at   DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
-			);
+			, exit_witness_only
+				INTEGER NOT NULL DEFAULT 0 CHECK (exit_witness_only IN (0, 1)));
 CREATE UNIQUE INDEX idx_bark_movements_action_id
 				ON bark_movements (action_id) WHERE action_id IS NOT NULL;
 CREATE VIEW vtxo_view AS

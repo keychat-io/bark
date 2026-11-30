@@ -167,7 +167,7 @@ use crate::persist::BarkPersister;
 use crate::persist::models::StoredExit;
 use crate::psbtext::PsbtInputExt;
 use crate::subsystem::{ExitMovement, Subsystem};
-use crate::vtxo::VtxoStateKind;
+use crate::vtxo::{VtxoStateKind, WalletVtxo};
 
 /// What is known about the CPFP child of a pending exit transaction.
 pub(crate) enum ChildState {
@@ -225,6 +225,7 @@ impl ExitInner {
 		&mut self,
 		vtxos: &[impl Borrow<Vtxo<Bare>>],
 		skip_standardness_checks: bool,
+		reviewed_inputs: Option<&HashMap<ark::VtxoId, &WalletVtxo>>,
 	) -> anyhow::Result<()> {
 		if vtxos.is_empty() {
 			return Ok(());
@@ -279,14 +280,33 @@ impl ExitInner {
 				}
 			};
 
-			let movement_id = self.movement_manager.new_movement_with_update(
-				Subsystem::EXIT,
-				ExitMovement::Exit.to_string(),
-				MovementUpdate::new()
-					.intended_and_effective_balance(balance)
-					.consumed_vtxo(vtxo_id)
-					.sent_to([MovementDestination::new(payment_method, vtxo.amount())]),
-			).await.context("Failed to register exit movement")?;
+			// A failed exit-state write can leave the movement committed. Reuse
+			// that original owner on retry instead of creating a second pending
+			// ledger entry for the same input after restart.
+			let update = MovementUpdate::new()
+				.intended_and_effective_balance(balance)
+				.consumed_vtxo(vtxo_id)
+				.sent_to([MovementDestination::new(payment_method, vtxo.amount())]);
+			if let Some(inputs) = reviewed_inputs {
+				let input = inputs.get(&vtxo_id).context("reviewed exit input owner missing")?;
+				let stored = self.movement_manager.start_exit_checked(
+					StoredExit::new(&ExitVtxo::new(vtxo, tip, None)), &input.state, update,
+				).await?;
+				self.exit_vtxos.push(ExitVtxo::from_entry(stored, input));
+				continue;
+			}
+			let mut action = format!("exit:{vtxo_id}");
+			let movement_id = loop {
+				let id = self.movement_manager.get_or_create_movement_with_action(
+					Subsystem::EXIT, ExitMovement::Exit.to_string(), &action, update.clone(),
+				).await.context("Failed to register exit movement")?;
+				if self.persister.get_movement_by_id(id).await?.status == MovementStatus::Pending {
+					break id;
+				}
+				// A canceled/finished attempt remains terminal. Its stable ID
+				// identifies the next attempt without a separate generation store.
+				action = format!("exit:{vtxo_id}:after:{id}");
+			};
 
 			// We avoid composing the TXID vector since that requires access to the onchain wallet,
 			// as such the ExitVtxo will be considered uninitialized.
@@ -419,6 +439,61 @@ pub struct Exit {
 	inner: Arc<tokio::sync::RwLock<ExitInner>>,
 }
 
+#[cfg(all(test, feature = "sqlite"))]
+mod scoped_exit_tests {
+	use super::*;
+	use ark::test_util::VTXO_VECTORS;
+	use bitcoin::hashes::Hash;
+	use crate::notification::NotificationDispatch;
+	use crate::persist::sqlite::SqliteClient;
+	use crate::vtxo::VtxoState;
+
+	#[tokio::test]
+	async fn scoped_exit_history_preserves_mixed_and_completed_exits_after_reopen() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("scoped-exits.sqlite");
+		let key = "raw:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		let first = &VTXO_VECTORS.board_vtxo;
+		let second = &VTXO_VECTORS.arkoor_htlc_out_vtxo;
+		let unrelated = &VTXO_VECTORS.round2_vtxo;
+		let block = bitcoin_ext::BlockRef {
+			height: 123.into(),
+			hash: bitcoin::BlockHash::from_byte_array([1; 32]),
+		};
+		let claim_txid = Txid::from_byte_array([2; 32]);
+		{
+			let db = SqliteClient::open_with_key(path.clone(), key.to_owned()).unwrap();
+			db.store_vtxos(&[(first, &VtxoState::Spent), (second, &VtxoState::Spent),
+				(unrelated, &VtxoState::Spent)]).await.unwrap();
+			for (vtxo_id, state) in [
+				(first.id(), ExitState::new_claimed(block.height, claim_txid, block)),
+				(second.id(), ExitState::new_claimable(block.height, block, None)),
+				(unrelated.id(), ExitState::new_claimable(block.height, block, None)),
+			] {
+				db.store_exit_vtxo_entry(&StoredExit { vtxo_id, state, history: Vec::new(),
+					movement_id: None }).await.unwrap();
+			}
+		}
+
+		let db = Arc::new(SqliteClient::open_with_key(path, key.to_owned()).unwrap());
+		let chain = Arc::new(ChainSource::offline_for_test(bitcoin::Network::Regtest));
+		let movements = Arc::new(MovementManager::new(db.clone(), NotificationDispatch::new()));
+		let exits = Exit::new(db.clone(), chain, movements).await.unwrap();
+		exits.load().await.unwrap();
+		assert!(exits.get_exit_vtxo(first.id()).await.is_none());
+
+		let mixed = exits.scoped_exit_vtxos(&[first.id(), second.id()]).await.unwrap();
+		assert_eq!(mixed.len(), 2);
+		assert!(mixed.iter().any(|exit| exit.id() == second.id() && exit.is_claimable()));
+		assert!(mixed.iter().any(|exit| exit.id() == first.id() && exit.claim_tx_confirmed()));
+
+		let finished = exits.scoped_exit_vtxos(&[first.id()]).await.unwrap();
+		assert_eq!(finished.len(), 1);
+		assert_eq!(finished[0].claim_txid(), Some(claim_txid));
+		assert_eq!(finished[0].amount(), first.amount());
+	}
+}
+
 impl Exit {
 	pub(crate) async fn new(
 		persister: Arc<dyn BarkPersister>,
@@ -503,6 +578,43 @@ impl Exit {
 		guard.exit_vtxos.clone()
 	}
 
+	/// Reads the exact exit group, including terminal claims after reopen.
+	pub async fn scoped_exit_vtxos(&self, ids: &[VtxoId]) -> anyhow::Result<Vec<ExitVtxo>> {
+		let guard = self.inner.read().await;
+		let mut exits = guard.exit_vtxos.iter().filter(|exit| ids.contains(&exit.id()))
+			.cloned().collect::<Vec<_>>();
+		let missing = ids.iter().copied().filter(|id| !exits.iter().any(|exit| exit.id() == *id))
+			.collect::<Vec<_>>();
+		if missing.is_empty() { return Ok(exits); }
+		let entries = guard.persister.get_exit_vtxo_entries_by_ids(&missing).await?;
+		let persisted_ids = entries.iter().map(|entry| entry.vtxo_id).collect::<Vec<_>>();
+		let mut vtxos = guard.persister.get_wallet_vtxos(&persisted_ids).await?.into_iter()
+			.map(|vtxo| (vtxo.id(), vtxo)).collect::<std::collections::HashMap<_, _>>();
+		for entry in entries {
+			let vtxo = vtxos.remove(&entry.vtxo_id).context("scoped exit VTXO missing")?;
+			exits.push(ExitVtxo::from_entry(entry, &vtxo));
+		}
+		Ok(exits)
+	}
+
+	/// Durable evidence after an interrupted start, rather than the in-memory
+	/// cache which may not yet reflect a committed database write.
+	pub async fn has_exit_checkpoint(&self) -> anyhow::Result<bool> {
+		let inner = self.inner.read().await;
+		Ok(!inner.persister.get_exit_vtxo_entries().await?.is_empty())
+	}
+
+	pub async fn has_recorded_exit(&self, ids: &[VtxoId]) -> anyhow::Result<bool> {
+		let inner = self.inner.read().await;
+		Ok(inner.persister.get_exit_vtxo_entries().await?.iter().any(|entry|
+			ids.contains(&entry.vtxo_id) && entry.state.kind() != ExitStateKind::Canceled))
+	}
+	pub async fn has_all_recorded_exits(&self, ids: &[VtxoId]) -> anyhow::Result<bool> {
+		let inner=self.inner.read().await;
+		let recorded=inner.persister.get_exit_vtxo_entries().await?.into_iter().filter(|e|e.state.kind()!=ExitStateKind::Canceled).map(|e|e.vtxo_id).collect::<HashSet<_>>();
+		Ok(ids.iter().all(|id|recorded.contains(id)))
+	}
+
 	/// Returns statuses for every exit, live and finished.
 	pub async fn list_all(
 		&self,
@@ -563,6 +675,25 @@ impl Exit {
 		guard.exit_vtxos.iter().any(|ev| ev.state().is_pending())
 	}
 
+	/// Total balance held in VTXOs whose exit chain is confirmed onchain but hasn't yet
+	/// been drained back into the onchain wallet (exit state in `{AwaitingDelta,
+	/// Claimable, ClaimInProgress}` — i.e. the VTXO is `Exited` but not yet `Claimed`).
+	///
+	/// Returns [None] if the lock is currently held by a writer.
+	pub fn try_pending_total(&self) -> Option<Amount> {
+		self.inner.try_read().ok().map(|guard| {
+			guard.exit_vtxos.iter()
+				.filter(|ev| matches!(
+					ev.state(),
+					ExitState::AwaitingDelta(_)
+					| ExitState::Claimable(_)
+					| ExitState::ClaimInProgress(_),
+				))
+				.map(|ev| ev.amount())
+				.sum()
+		})
+	}
+
 	/// Returns the earliest block height at which all tracked exits will be claimable
 	pub async fn all_claimable_at_height(&self) -> Option<BlockHeight> {
 		let guard = self.inner.read().await;
@@ -584,8 +715,8 @@ impl Exit {
 	/// doing this.
 	pub async fn start_exit_for_entire_wallet(&self) -> anyhow::Result<()> {
 		let mut guard = self.inner.write().await;
-		let all_vtxos = guard.persister.get_vtxos_by_state(&VtxoStateKind::UNSPENT_STATES).await?
-			.into_iter();
+		let mut all_vtxos = guard.persister.get_vtxos_by_state(&VtxoStateKind::UNSPENT_STATES).await?;
+		all_vtxos.retain(|vtxo| vtxo.state != crate::vtxo::VtxoState::EPOCH_RECOVERY_PENDING);
 
 		// Partition: separate eligible VTXOs from dust
 		let total_vtxos = all_vtxos.len();
@@ -613,7 +744,7 @@ impl Exit {
 			return Ok(());
 		}
 
-		guard.start_exit_for_vtxos(&eligible, false).await
+		guard.start_exit_for_vtxos(&eligible, false, None).await
 	}
 
 	/// Starts the unilateral exit process for the given VTXOs.
@@ -627,7 +758,14 @@ impl Exit {
 		vtxos: &[impl Borrow<Vtxo<Bare>>],
 	) -> anyhow::Result<()> {
 		let mut guard = self.inner.write().await;
-		guard.start_exit_for_vtxos(vtxos, false).await
+		guard.start_exit_for_vtxos(vtxos, false, None).await
+	}
+
+	/// Starts only inputs whose reviewed state and holder still match at commit.
+	pub(crate) async fn start_exit_for_reviewed_vtxos(&self, vtxos: &[WalletVtxo]) -> anyhow::Result<()> {
+		let reviewed = vtxos.iter().map(|v| (v.id(), v)).collect();
+		let inputs = vtxos.iter().map(|v| &v.vtxo).collect::<Vec<_>>();
+		self.inner.write().await.start_exit_for_vtxos(&inputs, false, Some(&reviewed)).await
 	}
 
 	/// Similar to [Exit::start_exit_for_vtxos], but it skips any dust/standardness checks.
@@ -639,7 +777,7 @@ impl Exit {
 		vtxos: &[impl Borrow<Vtxo<Bare>>],
 	) -> anyhow::Result<()> {
 		let mut guard = self.inner.write().await;
-		guard.start_exit_for_vtxos(vtxos, true).await
+		guard.start_exit_for_vtxos(vtxos, true, None).await
 	}
 
 	/// Cancels the unilateral exit for the given VTXO.

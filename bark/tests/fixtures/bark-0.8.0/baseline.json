@@ -1,0 +1,203 @@
+{
+  "properties": {
+    "network": "regtest",
+    "fingerprint": "24d46856",
+    "server_pubkey": "03178e228dd91b8b54f0df1c6314c0a25647f3b05f0fdb8484c736854e2ee3773d",
+    "server_mailbox_pubkey": "03178e228dd91b8b54f0df1c6314c0a25647f3b05f0fdb8484c736854e2ee3773d"
+  },
+  "mailbox_checkpoint": 73,
+  "offchain": {
+    "spendable": 50000,
+    "needs_refresh": 0,
+    "pending_lightning_send": 0,
+    "claimable_lightning_receive": 0,
+    "pending_in_round": 0,
+    "pending_exit": 0,
+    "pending_board": 28000,
+    "pending_arkoor_send": 0,
+    "pending_offboard": 24000,
+    "total": 102000
+  },
+  "vtxos": [
+    [
+      "21aab1e7377fb3651251a9212ff986b4c343415b2c0259b6ffbba7f588091973:0",
+      18000,
+      {
+        "type": "spendable"
+      },
+      "037ee5b45c9abbbca4b9ca3014c6fb86e9a78ad8b80f7029e1f6a0b432de660bf1"
+    ],
+    [
+      "01ea0d8eed335c444141ca94c7ce8c12d838fbc778e56af5da57100bb5b9c68b:0",
+      24000,
+      {
+        "type": "locked",
+        "holder": {
+          "type": "action",
+          "id": "offboard-43-fixture"
+        }
+      },
+      "024a582783c602a36e01da7978cecfbcf21129a5c32bab53e405a9eb760a800c45"
+    ],
+    [
+      "3f06a3b59a8c3fcac2fd5a8bf97841d654c0802c5696b4ad059b3ae1d5748db7:0",
+      28000,
+      {
+        "type": "locked",
+        "holder": {
+          "type": "action",
+          "id": "board.c6d6d1404d531da2cab3c705fa05b1a27de8d74b595e9bf826046e6dcf68b89f.0"
+        }
+      },
+      "0208e650a05de81726d11f696f88dde6b06ee3ca8017b4e86db4f577380182f282"
+    ],
+    [
+      "23588a134f33f347876e12f95503d00a467fa1d505d4517fdb8656bcc4c4ceee:0",
+      32000,
+      {
+        "type": "spendable"
+      },
+      "039aefadb02c58218a436cbd2daf9662d0999793d9ef490a61cf06f22b59ccc05d"
+    ]
+  ],
+  "movements": [
+    {
+      "id": 1,
+      "status": "successful",
+      "subsystem": {
+        "name": "bark.arkoor",
+        "kind": "receive"
+      },
+      "metadata": {},
+      "intended_balance": 74000,
+      "effective_balance": 74000,
+      "offchain_fee": 0,
+      "sent_to": [],
+      "received_on": [],
+      "input_vtxos": [],
+      "output_vtxos": [
+        "01ea0d8eed335c444141ca94c7ce8c12d838fbc778e56af5da57100bb5b9c68b:0",
+        "21aab1e7377fb3651251a9212ff986b4c343415b2c0259b6ffbba7f588091973:0",
+        "23588a134f33f347876e12f95503d00a467fa1d505d4517fdb8656bcc4c4ceee:0"
+      ],
+      "exited_vtxos": [],
+      "time": {
+        "created_at": "2026-11-23T17:21:01.166878+08:00",
+        "updated_at": "2026-11-23T17:21:01.170708+08:00",
+        "completed_at": "2026-11-23T17:21:01.174357+08:00"
+      }
+    },
+    {
+      "id": 2,
+      "status": "pending",
+      "subsystem": {
+        "name": "bark.offboard",
+        "kind": "offboard"
+      },
+      "metadata": {},
+      "intended_balance": -24000,
+      "effective_balance": -24000,
+      "offchain_fee": 1200,
+      "sent_to": [
+        {
+          "destination": {
+            "type": "bitcoin",
+            "value": "bcrt1px7d0dcp0x3kkxpk6zv824ren3rzry4j3f3vyjdgx2pq4qhwsmd3sg5hjq9"
+          },
+          "amount": 22800
+        }
+      ],
+      "received_on": [],
+      "input_vtxos": [
+        "01ea0d8eed335c444141ca94c7ce8c12d838fbc778e56af5da57100bb5b9c68b:0"
+      ],
+      "output_vtxos": [],
+      "exited_vtxos": [],
+      "time": {
+        "created_at": "2026-11-23T17:21:01.175811+08:00",
+        "updated_at": "2026-11-23T17:21:01.175811+08:00",
+        "completed_at": null
+      }
+    },
+    {
+      "id": 3,
+      "status": "pending",
+      "subsystem": {
+        "name": "bark.board",
+        "kind": "board"
+      },
+      "metadata": {},
+      "intended_balance": 28000,
+      "effective_balance": 28000,
+      "offchain_fee": 1000,
+      "sent_to": [],
+      "received_on": [],
+      "input_vtxos": [],
+      "output_vtxos": [
+        "3f06a3b59a8c3fcac2fd5a8bf97841d654c0802c5696b4ad059b3ae1d5748db7:0"
+      ],
+      "exited_vtxos": [],
+      "time": {
+        "created_at": "2026-11-23T17:21:01.188373+08:00",
+        "updated_at": "2026-11-23T17:21:01.188373+08:00",
+        "completed_at": null
+      }
+    }
+  ],
+  "offboard": {
+    "id": "offboard-43-fixture",
+    "initiated_at": null,
+    "destination": "bcrt1px7d0dcp0x3kkxpk6zv824ren3rzry4j3f3vyjdgx2pq4qhwsmd3sg5hjq9",
+    "onchain_output_amount": 22800,
+    "committed_fee": 1200,
+    "committed_fee_rate": 250,
+    "kind": {
+      "OffboardWhole": {
+        "input_vtxo_ids": [
+          "01ea0d8eed335c444141ca94c7ce8c12d838fbc778e56af5da57100bb5b9c68b:0"
+        ]
+      }
+    },
+    "recovery_automatic": true,
+    "progress": {
+      "ReadyForOffboard": {
+        "offboard_vtxo_ids": [
+          "01ea0d8eed335c444141ca94c7ce8c12d838fbc778e56af5da57100bb5b9c68b:0"
+        ],
+        "prior_txid": null
+      }
+    }
+  },
+  "board_id": "board.c6d6d1404d531da2cab3c705fa05b1a27de8d74b595e9bf826046e6dcf68b89f.0",
+  "board_vtxo_id": "3f06a3b59a8c3fcac2fd5a8bf97841d654c0802c5696b4ad059b3ae1d5748db7:0",
+  "board_movement_id": 3,
+  "board_confirmations": 6,
+  "board_funding_psbt": "70736274ff01005e0200000001d3dfe5e184d719896e497bd4ed25001de65f1d838a1263c9c822ccebc9a314c50000000000fdffffff0148710000000000002251201fe4cef38f3da6eedd0148f154e490fab3492df670013f2c4d7334b6635b15f1640000000001012b007d0000000000002251207d53c777459fc97d1b93e1ba74324908ec585b5b70cc2ccc09ceabb66a1924c801084201406720e3f350a41c9ddeff9f6f52899c5d36aae95f2967e2909d8a9459d6f36ba0a5442d8afdca138fe2b6377e40f3cc9efbc81a4234c81cf5de300455e959590e0000",
+  "onchain_confirmed_sat": 104000,
+  "onchain_spendable_sat": 42000,
+  "onchain_utxos": [
+    [
+      "80020e01961d4c8e0b8183f0d39e35ebe1913db63138fb882480a33eddba8e3b:0",
+      {
+        "value": 42000,
+        "script_pubkey": "51202be780a0419ffafc4ac9043d3d4d59ba22877d71927e38d4f0574f2048982c1b"
+      },
+      false
+    ],
+    [
+      "e598ea5de8565a0872addc4dc1f3e7c6079a4a02c31067528df455753b93ba60:0",
+      {
+        "value": 62000,
+        "script_pubkey": "512016db70597b154ca19af62e2439b9fc60c5ab248e50c3d71c33b610941ed88640"
+      },
+      true
+    ]
+  ],
+  "onchain_history": [
+    "80020e01961d4c8e0b8183f0d39e35ebe1913db63138fb882480a33eddba8e3b",
+    "e598ea5de8565a0872addc4dc1f3e7c6079a4a02c31067528df455753b93ba60",
+    "c6d6d1404d531da2cab3c705fa05b1a27de8d74b595e9bf826046e6dcf68b89f",
+    "c514a3c9ebcc22c8c963128a831d5fe61d0025edd47b496e8919d784e1e5dfd3"
+  ],
+  "onchain_receive_address": "bcrt1p90ncpgzpnla0cjkfqs7n6n2ehg3gwlt3jflr348s2a8jqjyc9sdskr76wf"
+}

@@ -455,4 +455,3 @@ mod test {
 		assert!(MailboxType::from_str("ARKOOR_RECEIVE").is_err()); // case-sensitive
 	}
 }
-

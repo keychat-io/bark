@@ -1,8 +1,13 @@
 
 mod pay;
+pub use pay::LightningQuoteChanged;
 mod receive;
+pub(crate) mod recovery;
 
 pub use self::pay::LightningSendOptions;
+pub use self::recovery::{
+	LightningRecovery, LightningRecoveryDirection, LightningRecoveryQuoteChanged, LightningRecoveryStatus,
+};
 pub use self::receive::Bolt11InvoiceBuilder;
 
 use anyhow::Context;

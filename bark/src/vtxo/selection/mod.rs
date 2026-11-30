@@ -61,7 +61,7 @@
 
 mod inputs;
 
-pub use inputs::{FeeScheme, InputSelection, SelectedFeeInfos};
+pub use inputs::{InsufficientFunds, FeeScheme, InputSelection, SelectedFeeInfos};
 
 use std::borrow::Borrow;
 use std::collections::HashSet;

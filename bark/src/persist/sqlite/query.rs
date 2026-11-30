@@ -152,6 +152,25 @@ pub fn create_new_movement(
 	Ok(MovementId::new(id))
 }
 
+pub fn get_or_create_movement_for_action(
+	tx: &Transaction,
+	subsystem: &MovementSubsystem,
+	time: DateTime<chrono::Local>,
+	action_id: &str,
+	update: crate::movement::update::MovementUpdate,
+) -> anyhow::Result<(MovementId, bool)> {
+	match get_movement_id_by_action(tx, action_id)? {
+		Some(id) => Ok((id, false)),
+		None => {
+			let id = create_new_movement(tx, MovementStatus::Pending, subsystem, time, Some(action_id))?;
+			let mut movement = get_movement_by_id(tx, id)?;
+			update.apply_to(&mut movement, time);
+			update_movement(tx, &movement)?;
+			Ok((id, true))
+		},
+	}
+}
+
 pub fn get_movement_id_by_action(
 	tx: &Transaction,
 	action_id: &str,
@@ -242,6 +261,33 @@ pub fn get_all_movements(conn: &Connection) -> anyhow::Result<Vec<Movement>> {
 		results.push(row_to_movement(row)?);
 	}
 	Ok(results)
+}
+
+pub fn get_starting_lightning_recovery_movement_ids(conn: &Connection)
+	-> anyhow::Result<Vec<MovementId>>
+{
+	let mut statement = conn.prepare(
+		"SELECT id FROM bark_movements WHERE status = 'pending'
+		 AND json_type(metadata, '$.keychat_lightning_recovery') IS NOT NULL ORDER BY id",
+	)?;
+	let found = statement.query_map([], |row| row.get(0).map(MovementId))?;
+	Ok(found.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get_scoped_recovery_movement_ids(conn: &Connection, ids: &[VtxoId])
+	-> anyhow::Result<Vec<MovementId>>
+{
+	let ids = serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+	let mut statement = conn.prepare(
+		"SELECT DISTINCT m.id FROM bark_movements_exited_vtxos x
+		 JOIN bark_movements m ON m.id = x.movement_id
+		 WHERE x.vtxo_id IN (SELECT value FROM json_each(?1))
+		   AND (json_type(m.metadata, '$.keychat_lightning_recovery') IS NOT NULL
+		     OR json_type(m.metadata, '$.keychat_offboard_recovery') IS NOT NULL)
+		 ORDER BY m.id",
+	)?;
+	let found = statement.query_map([ids], |row| row.get(0).map(MovementId))?;
+	Ok(found.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn get_movement_by_id(conn: &Connection, id: MovementId) -> anyhow::Result<Movement> {
@@ -350,12 +396,16 @@ pub fn update_round_state(
 	conn: &Connection,
 	state: &StoredRoundState,
 ) -> anyhow::Result<()> {
-	let bytes = rmp_serde::to_vec(&SerdeRoundState::from(state.state())).expect("can serialize");
+	update_round_state_data(conn, state.id(), state.state())
+}
+
+pub fn update_round_state_data(conn: &Connection, id: RoundStateId, state: &RoundState) -> anyhow::Result<()> {
+	let bytes = rmp_serde::to_vec(&SerdeRoundState::from(state)).expect("can serialize");
 	let mut stmt = conn.prepare(
 		"UPDATE bark_round_state SET state = :state WHERE id = :id",
 	)?;
 	stmt.execute(named_params! {
-		":id": state.id().0 as i64,
+		":id": id.0 as i64,
 		":state": bytes,
 	})?;
 	Ok(())
@@ -634,6 +684,19 @@ pub fn update_vtxo_state_checked(
 			state_kind IN (SELECT atom FROM json_each(:old_states)) AND
 			state != :state";
 
+	// Exit registration and new operation locks use the same write transaction.
+	// Preserve a current holder's idempotent relock and all progress transitions.
+	if matches!(new_state, VtxoState::Locked { .. }) {
+		if let Some(exit) = get_exit_vtxo_entry(conn, &vtxo_id)? {
+			if exit.state.kind() != crate::exit::ExitStateKind::Canceled
+				&& exit.movement_id.map(|mid| get_movement_by_id(conn, mid))
+					.transpose()?.is_some_and(|m| m.metadata
+						.get("keychat_force_exit_input_reserved").and_then(|v| v.as_bool()) == Some(true)) {
+				let current = get_wallet_vtxo_by_id(conn, vtxo_id)?.context("exit input missing")?;
+				ensure!(current.state == new_state, "VTXO is reserved by an exit");
+			}
+		}
+	}
 	let new_state_blob = serde_json::to_vec(&new_state)?;
 	let mut statement = conn.prepare(query)?;
 	let nb_inserted = statement.execute(named_params! {
@@ -719,9 +782,10 @@ pub fn get_unregistered_vtxo_ids(
 	conn: &Connection,
 ) -> anyhow::Result<Vec<VtxoId>> {
 	let mut statement = conn.prepare(
-		"SELECT id FROM vtxo_view WHERE registered = 0 AND state_kind != ?",
+		"SELECT id FROM vtxo_view WHERE registered = 0 AND state_kind != ? AND state != ?",
 	)?;
-	let mut rows = statement.query([VtxoStateKind::Spent.as_str()])?;
+	let pending = serde_json::to_vec(&VtxoState::EPOCH_RECOVERY_PENDING)?;
+	let mut rows = statement.query(params![VtxoStateKind::Spent.as_str(), pending])?;
 
 	let mut ids = Vec::new();
 	while let Some(row) = rows.next()? {
@@ -917,6 +981,26 @@ pub fn get_exit_vtxo_entry(conn: &Connection, id: &VtxoId) -> anyhow::Result<Opt
 	}
 }
 
+pub fn get_exit_vtxo_entries_by_ids(conn: &Connection, ids: &[VtxoId])
+	-> anyhow::Result<Vec<StoredExit>>
+{
+	let ids = serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+	let mut statement = conn.prepare(
+		"SELECT vtxo_id, state, history, movement_id FROM bark_exit_states
+		 WHERE vtxo_id IN (SELECT value FROM json_each(?1))",
+	)?;
+	let mut rows = statement.query([ids])?;
+	let mut result = Vec::new();
+	while let Some(row) = rows.next()? {
+		let vtxo_id = VtxoId::from_str(&row.get::<usize, String>(0)?)?;
+		let state = serde_json::from_str(&row.get::<usize, String>(1)?)?;
+		let history = serde_json::from_str(&row.get::<usize, String>(2)?)?;
+		let movement_id = row.get::<usize, Option<u32>>(3)?.map(MovementId::new);
+		result.push(StoredExit { vtxo_id, state, history, movement_id });
+	}
+	Ok(result)
+}
+
 pub fn get_exit_vtxo_entries_with_states(
 	conn: &Connection,
 	states: &[ExitStateKind],
@@ -1108,17 +1192,24 @@ pub fn record_settled_lightning_receive(
 	preimage: Preimage,
 	invoice: &Bolt11Invoice,
 	amount: Amount,
+	exit_witness_only: bool,
 ) -> anyhow::Result<()> {
 	let query = "
-		INSERT INTO bark_settled_lightning_receive (payment_hash, preimage, invoice, amount_sat)
-		VALUES (:payment_hash, :preimage, :invoice, :amount_sat)
-		ON CONFLICT(payment_hash) DO NOTHING";
+		INSERT INTO bark_settled_lightning_receive
+			(payment_hash, preimage, invoice, amount_sat, exit_witness_only)
+		VALUES (:payment_hash, :preimage, :invoice, :amount_sat, :exit_witness_only)
+		ON CONFLICT(payment_hash) DO UPDATE SET
+			preimage = excluded.preimage, invoice = excluded.invoice, amount_sat = excluded.amount_sat,
+			settled_at = excluded.settled_at, exit_witness_only = 0
+		WHERE bark_settled_lightning_receive.exit_witness_only = 1
+			AND excluded.exit_witness_only = 0";
 	let mut statement = conn.prepare(query)?;
 	statement.execute(named_params! {
 		":payment_hash": payment_hash.as_hex().to_string(),
 		":preimage": preimage.as_hex().to_string(),
 		":invoice": invoice.to_string(),
 		":amount_sat": amount.to_sat() as i64,
+		":exit_witness_only": exit_witness_only,
 	})?;
 	Ok(())
 }
@@ -1128,7 +1219,7 @@ pub fn get_settled_lightning_receive(
 	payment_hash: PaymentHash,
 ) -> anyhow::Result<Option<SettledLightningReceive>> {
 	let query = "SELECT preimage, invoice, amount_sat, settled_at
-		FROM bark_settled_lightning_receive WHERE payment_hash = :payment_hash";
+		FROM bark_settled_lightning_receive WHERE payment_hash = :payment_hash AND exit_witness_only = 0";
 	let mut statement = conn.prepare(query)?;
 	let mut rows = statement.query(named_params! { ":payment_hash": payment_hash.as_hex().to_string() })?;
 
@@ -1147,6 +1238,19 @@ pub fn get_settled_lightning_receive(
 	Ok(Some(SettledLightningReceive { payment_hash, preimage, invoice, amount, settled_at }))
 }
 
+pub fn lightning_receive_exit_witness(conn: &Connection, hash: PaymentHash)
+	-> anyhow::Result<Option<Preimage>>
+{
+	let mut statement = conn.prepare(
+		"SELECT preimage FROM bark_settled_lightning_receive WHERE payment_hash = ?1",
+	)?;
+	let mut rows = statement.query([hash.as_hex().to_string()])?;
+	let Some(row) = rows.next()? else { return Ok(None) };
+	let preimage: String = row.get(0)?;
+	let preimage = Preimage::from_str(&preimage).context("invalid Lightning receive exit witness")?;
+	ensure!(preimage.compute_payment_hash() == hash, "Lightning receive exit witness is mismatched");
+	Ok(Some(preimage))
+}
 
 #[cfg(test)]
 mod test {

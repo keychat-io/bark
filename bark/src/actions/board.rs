@@ -5,8 +5,9 @@
 //! which is reachable from [`WalletAction::advance`], so those happen
 //! synchronously in [`crate::Wallet::board_psbt`]. This action takes over at the
 //! first point funds become committed (broadcast) and owns the durable part of
-//! the lifecycle: broadcast -> confirm -> register, plus the near-expiry exit
-//! salvage path. Identity (the funding tx, `id`, `vtxo_id`, `amount`,
+//! the lifecycle: broadcast -> confirm -> register. The embedding wallet can
+//! authorize a near-expiry exit through its fixed maintenance pass.
+//! Identity (the funding tx, `id`, `vtxo_id`, `amount`,
 //! `movement_id`) lives on [`Board`] as top-level fields; the mutable bit is the
 //! [`Progress`] enum.
 
@@ -16,17 +17,21 @@ use log::{error, info, warn};
 
 use ark::{ProtocolEncoding, Vtxo};
 use ark::vtxo::{Full, VtxoId};
-use bitcoin_ext::{BlockDelta, TxStatus};
-use server_rpc::protos;
+use bitcoin_ext::{BlockHeight, TxStatus};
+use server_rpc::{ServerConnection, protos};
 
 use crate::Wallet;
 use crate::actions::{
 	Advance, AdvanceError, IntoAdvanceResult, WalletAction, WalletActionCheckpoint, WalletActionId,
 };
 use crate::chain::BroadcastError;
+use crate::exit::ExitStateKind;
 use crate::movement::{MovementId, MovementStatus};
 use crate::movement::update::MovementUpdate;
 use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind};
+
+mod protection;
+pub use self::protection::{BoardExitAssessment, BoardExitCandidate, BoardExitTerms};
 
 /// Whether every input has a final witness or scriptSig.
 ///
@@ -64,9 +69,39 @@ pub struct Board {
 	pub amount: Amount,
 	/// Created up front in `board_psbt` so re-driving never duplicates a movement.
 	pub movement_id: MovementId,
+	/// Trusted registration threshold at Keychat funding acceptance. Older
+	/// checkpoints have no such fact and can still register cooperatively.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) required_confirmations: Option<u32>,
 
 	// Mutable state:
 	pub progress: Progress,
+	#[serde(default, skip_serializing_if = "BoardRecovery::is_pending")]
+	pub(crate) recovery: BoardRecovery,
+}
+
+/// Typed outcome of the fixed maintenance pass's attempted registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoardRegistrationFailure {
+	ServerUnavailable,
+	ServerRejected,
+	/// The attempt did not establish registration or a recognized response.
+	RegistrationUnconfirmed,
+}
+
+/// Stored independently of the phase so old checkpoints still deserialize.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) enum BoardRecovery {
+	#[default]
+	Pending,
+	Registering { attempt: u64 },
+	RegistrationFailed { attempt: u64, failure: BoardRegistrationFailure },
+	ExitSelected { failure: BoardRegistrationFailure },
+	Registered,
+}
+
+impl BoardRecovery {
+	fn is_pending(&self) -> bool { *self == Self::Pending }
 }
 
 impl Board {
@@ -118,11 +153,8 @@ pub enum Progress {
 		signed_vtxo: Vtxo<Full>,
 	},
 	/// Funding tx seen in the mempool or a block. Each pass waits for
-	/// `required_board_confirmations`, registers with the server once confirmed, and
-	/// kicks off an exit if the vtxo nears expiry unregistered (salvage). This
-	/// mirrors the pre-action `sync_pending_boards` loop body so registration keeps
-	/// being retried (with the vtxo left Locked) until it succeeds, the board exits,
-	/// or it expires.
+	/// `required_board_confirmations` and tries cooperative registration. Paid
+	/// exits require a separate decision from the embedding wallet.
 	Confirming {
 		/// Most recent reason the board parked without progress, for
 		/// diagnostics.
@@ -238,6 +270,7 @@ async fn run_broadcast(
 	board: &Board,
 	signed_vtxo: &Vtxo<Full>,
 ) -> Result<BroadcastOutcome, AdvanceError> {
+	validate_broadcast_proof(wallet, board, signed_vtxo).await?;
 	// The server doesn't know this vtxo until `register_board`, so skip the
 	// recovery-mailbox post `store_locked_vtxos` would do (it would fail the
 	// mailbox FK to `vtxo`); `register_board` posts it once accepted.
@@ -266,7 +299,7 @@ async fn run_broadcast(
 	// spent input is retried rather than fatal, so classifying afterwards would never
 	// reach the teardown. Only valid while the funding tx is absent, since a
 	// confirmed one spends its own inputs.
-	match funding_conflict(wallet, board).await? {
+	match funding_conflict(wallet, board, signed_vtxo.expiry_height()).await? {
 		// A confirmed funding tx spends its own inputs, which reads as a conflict, and
 		// the probe above cannot rule that out when the chain source errors. Write the
 		// board off on a positive "absent" answer only.
@@ -287,29 +320,35 @@ async fn run_broadcast(
 	}
 }
 
-/// `Confirming`. Mirrors the pre-action `sync_pending_boards` loop body, run
-/// once per drive: tear down if the vtxo has exited, re-broadcast if the funding
-/// tx dropped (or fail the board if it was double-spent), register once
-/// sufficiently confirmed, and kick off an exit near expiry (keeping the board
-/// around so registration can still win while the exit is abortable).
+/// Drive the ordinary cooperative board flow. The fixed maintenance pass owns
+/// registration in the early-exit window for boards with saved opening terms.
 async fn run_confirm(wallet: &Wallet, board: Board) -> Result<Advance<Board>, AdvanceError> {
-	let (_, ark_info) = wallet.require_server().await.retry()?;
-	let current_height = wallet.inner.chain.tip().await.retry()?;
-	let required = BlockDelta::new(ark_info.required_board_confirmations as u16);
-
+	if board.recovery == BoardRecovery::Registered {
+		finish_registration(wallet, &board).await.retry()?;
+		return Ok(Advance::Done);
+	}
 	let vtxo = wallet.get_vtxo_by_id(board.vtxo_id).await.retry()?;
+	let legacy_salvage = !wallet.inner.externally_managed_board_exits && board.required_confirmations.is_none();
 
-	// If an exit has progressed beyond the abortable stage, server-side
-	// registration can no longer succeed: finish the movement and stop.
 	if vtxo.state.kind() == VtxoStateKind::Exited {
 		wallet.inner.movements.finish_movement(board.movement_id, MovementStatus::Failed).await
 			.context("failed to finalize exited board movement").retry()?;
 		return Ok(Advance::Done);
 	}
 
-	// A previous drive already observed a confirmed double-spend of a funding
-	// tx input and marked the vtxo spent (see the `Fatal` arm below), but was
-	// interrupted before tearing the board down: finish the teardown.
+	if !legacy_salvage && wallet.inner.db.get_exit_vtxo_entry(&board.vtxo_id).await.retry()?
+		.is_some_and(|exit| exit.state.kind() != ExitStateKind::Canceled)
+	{
+		// Keep the onboarding and exit movements linked even if the first
+		// exit start was interrupted just after writing its checkpoint.
+		record_board_exit(wallet, &board).await.retry()?;
+		return Ok(park(board, None));
+	}
+	if matches!(board.recovery, BoardRecovery::ExitSelected { .. }) {
+		return Ok(park(board, None));
+	}
+
+	// A previous drive marked a funding conflict before finishing the movement.
 	if vtxo.state.kind() == VtxoStateKind::Spent {
 		wallet.inner.movements.finish_movement_with_update(
 			board.movement_id, MovementStatus::Failed,
@@ -318,117 +357,118 @@ async fn run_confirm(wallet: &Wallet, board: Board) -> Result<Advance<Board>, Ad
 		return Ok(Advance::Done);
 	}
 
-	let mut last_park_error = None;
-	let anchor = vtxo.chain_anchor();
-	let confs = match wallet.inner.chain.tx_status(anchor.txid).await {
-		Ok(TxStatus::Confirmed(block_ref)) =>
-			Some(current_height.checked_blocks_since(block_ref.height).unwrap_or(0).saturating_add(1)),
+	let current_height = wallet.inner.chain.tip().await.retry()?;
+	let funding_txid = board.funding_txid().abort()?;
+	let confs = match wallet.inner.chain.tx_status(funding_txid).await {
+		Ok(TxStatus::Confirmed(block_ref)) => confirmations(current_height, block_ref.height),
 		Ok(TxStatus::Mempool) => Some(0),
-		// Dropped from the mempool before confirming. Probe for a conflicting
-		// spend of the funding inputs: if one has confirmed the funding tx can
-		// never confirm, so the board is dead and re-broadcasting would strand
-		// it in a park-and-retry loop forever.
 		Ok(TxStatus::NotFound) => {
-			match funding_conflict(wallet, &board).await? {
+			let proof = wallet.get_full_vtxo(board.vtxo_id).await.retry()?;
+			validate_broadcast_proof(wallet, &board, &proof).await?;
+			match funding_conflict(wallet, &board, proof.expiry_height()).await? {
 				FundingConflict::Fatal => return fail_dead_board(wallet, &board).await,
-				// The funding tx may still confirm: park and re-check next
-				// drive.
-				FundingConflict::Undecided(reason) => {
-					return Ok(Advance::Park {
-						state: Board {
-							progress: Progress::Confirming {
-								last_park_error: Some(reason),
-							},
-							..board
-						},
-						wake_after: None,
-						error: None,
-					});
-				},
-				// Nothing conflicts: the probe already put the funding tx back
-				// in the mempool, so a single eviction doesn't strand the board
-				// forever (the old flow never did).
+				FundingConflict::Undecided(reason) => return Ok(park(board, Some(reason))),
 				FundingConflict::None => Some(0),
 			}
 		},
 		Err(_) => None,
 	};
 
-	if confs.is_some_and(|c| c >= required.to_u32()) {
-		// Attempt registration inline. A failure here (the server can't see
-		// enough confirmations yet, or refuses) is not terminal: leave the vtxo
-		// Locked and retry next drive, exactly like the old loop. The funding tx
-		// is already on-chain, so we must never fail-and-release.
-		match run_register(wallet, &board).await {
-			Ok(()) => return Ok(Advance::Done),
-			Err(e) => {
-				let reason = format!("{:#}", e);
-				warn!("Failed to register board {}: {}", board.id, reason);
-				last_park_error = Some(reason);
+	let maintenance_due = board.required_confirmations.is_some_and(|required| {
+		confs.is_some_and(|count| count >= required.max(1))
+			&& protection::within_exit_window(
+				wallet.config(), &vtxo.vtxo, current_height, wallet.inner.externally_managed_board_exits,
+			)
+	});
+	if maintenance_due || (confs.is_none() && !legacy_salvage) {
+		return Ok(park(board, None));
+	}
+
+	let (mut server, info) = wallet.require_server().await.retry()?;
+	let mut last_park_error = None;
+	if confs.is_some_and(|count| count as usize >= info.required_board_confirmations) {
+		let proof = wallet.get_full_vtxo(board.vtxo_id).await.retry()?;
+		match register_rpc(&mut server, &proof).await {
+			Ok(()) => {
+				return Ok(Advance::Next(Board { recovery: BoardRecovery::Registered, ..board }));
+			},
+			Err(error) => {
+				warn!("Failed to register board {}: {error:#}", board.id);
+				last_park_error = Some(error.to_string());
 			},
 		}
 	}
 
-	// Near expiry without registration: kick off an exit so the funds at least
-	// come back on-chain, but keep retrying registration while the exit is still
-	// abortable. The top-of-function `Exited` check tears the action down once
-	// the exit commits.
-	//
-	// I know this if is collapsible, but it reads better like this...
-	let exit_margin = wallet.config().vtxo_exit_margin;
-	if vtxo.expiry_height() <= current_height + exit_margin {
+	if legacy_salvage && vtxo.expiry_height() <= current_height + wallet.config().vtxo_exit_margin {
 		if !wallet.exit_mgr().is_exiting(vtxo.id()).await {
-			warn!("Board {} expired before confirmation, marking VTXO for exit", board.id);
-			wallet.inner.exit.start_exit_for_vtxos(&[vtxo.vtxo.clone()]).await.retry()?;
+			warn!("Board {} nears expiry before registration, marking its VTXO for exit", board.id);
+			wallet.inner.exit.start_exit_for_vtxos(&[vtxo.vtxo]).await.retry()?;
 		}
-		// Record unconditionally (idempotent): a crash after `start_exit_for_vtxos`
-		// would otherwise leave `is_exiting` true and never record the exit.
-		wallet.inner.movements.update_movement(
-			board.movement_id, MovementUpdate::new().exited_vtxo(board.vtxo_id),
-		).await.context("failed to record board exit on movement").retry()?;
+		record_board_exit(wallet, &board).await.retry()?;
 	}
+	Ok(park(board, last_park_error))
+}
 
-	Ok(Advance::Park {
+fn confirmations(tip: BlockHeight, confirmed_at: BlockHeight) -> Option<u32> {
+	tip.checked_blocks_since(confirmed_at)?.checked_add(1)
+}
+
+fn park(board: Board, last_park_error: Option<String>) -> Advance<Board> {
+	Advance::Park {
 		state: Board { progress: Progress::Confirming { last_park_error }, ..board },
 		wake_after: None,
 		error: None,
-	})
+	}
 }
 
-/// Register the board with the server, mark the vtxo spendable and finalize the
-/// movement. All steps are idempotent: the server tolerates an already-registered
-/// board and the state update is gated on the unspent states.
-async fn run_register(wallet: &Wallet, board: &Board) -> anyhow::Result<()> {
-	let (mut srv, _) = wallet.require_server().await?;
+async fn record_board_exit(wallet: &Wallet, board: &Board) -> anyhow::Result<()> {
+	wallet.inner.movements.update_movement(
+		board.movement_id, MovementUpdate::new().exited_vtxo(board.vtxo_id),
+	).await.context("failed to record board exit on movement")
+}
 
-	// Get the full vtxo (including the genesis chain) since we send the
-	// serialized bytes to the server.
-	let vtxo = wallet.get_full_vtxo(board.vtxo_id).await
-		.with_context(|| format!("board vtxo doesn't exist: {}", board.vtxo_id))?;
+async fn validate_broadcast_proof(
+	wallet: &Wallet, board: &Board, proof: &Vtxo<Full>,
+) -> Result<(), AdvanceError> {
+	let pin = wallet.properties().await.retry()?.server_pubkey
+		.context("board server identity is missing").retry()?;
+	if proof.id() != board.vtxo_id || board_action_id(proof.chain_anchor()) != board.id {
+		return Err(AdvanceError::Retry(anyhow::anyhow!(
+			"board exit evidence does not match the funding action",
+		)));
+	}
+	crate::board::validate_board_exit_proof(proof, board.funding().retry()?, pin).retry()
+}
 
-	srv.client.register_board_vtxo(protos::BoardVtxoRequest {
-		board_vtxo: vtxo.serialize(),
-	}).await.context("error registering board with the Ark server")?;
+async fn register_rpc(server: &mut ServerConnection, proof: &Vtxo<Full>) -> Result<(), tonic::Status> {
+	server.client.register_board_vtxo(protos::BoardVtxoRequest {
+		board_vtxo: proof.serialize(),
+	}).await?;
+	Ok(())
+}
 
-	// Release only our own lock: an idempotent re-register must not steal a
-	// lock that another operation has since acquired.
+/// Persist acceptance before the local unlock. A storage or mailbox failure
+/// after acceptance must never be mistaken for a refused registration.
+async fn record_registration(wallet: &Wallet, mut board: Board) -> anyhow::Result<()> {
+	board.recovery = BoardRecovery::Registered;
+	wallet.store_board_checkpoint(&board).await?;
+	finish_registration(wallet, &board).await
+}
+
+async fn finish_registration(wallet: &Wallet, board: &Board) -> anyhow::Result<()> {
 	wallet.unlock_vtxos(
-		[vtxo.id()], Some(VtxoLockHolder::Movement { id: board.movement_id }),
+		[board.vtxo_id], Some(VtxoLockHolder::Movement { id: board.movement_id }),
 	).await?;
 
-	// Post vtxo ID for recovery (non-critical, just log errors). Done here
-	// rather than in `store_locked_vtxos` because the server only has the
-	// vtxo row after `register_board_vtxo` above, so the mailbox FK would
-	// otherwise fail.
-	if let Err(e) = wallet.post_recovery_vtxo_ids([vtxo.id()]).await {
-		error!("Failed to post recovery vtxo ID to server: {:#}", e);
-	}
-
-	// TODO(pc): Cancel any pending exits for the VTXO once we support doing so.
 	wallet.inner.movements.finish_movement(board.movement_id, MovementStatus::Successful).await
 		.context("failed to finalize board movement")?;
 
-	info!("Registered board {}", vtxo.id());
+	// The server's board row now exists, so the recovery mailbox can reference it.
+	if let Err(error) = wallet.post_recovery_vtxo_ids([board.vtxo_id]).await {
+		error!("Failed to post board recovery VTXO ID: {error:#}");
+	}
+
+	info!("Registered board {}", board.vtxo_id);
 	Ok(())
 }
 
@@ -465,6 +505,7 @@ enum FundingConflict {
 async fn funding_conflict(
 	wallet: &Wallet,
 	board: &Board,
+	expiry: BlockHeight,
 ) -> Result<FundingConflict, AdvanceError> {
 	for input in &board.funding().abort()?.input {
 		let parent = input.previous_output.txid;
@@ -499,6 +540,9 @@ async fn funding_conflict(
 		// still open and the party holding the signatures may yet broadcast.
 		return Ok(FundingConflict::Undecided("awaiting external funding broadcast".into()));
 	};
+	if wallet.inner.chain.tip_ref_uncached().await.retry()?.height >= expiry {
+		return Ok(FundingConflict::Undecided("board funding has expired".into()));
+	}
 	match wallet.inner.chain.broadcast_package(std::slice::from_ref(&tx)).await {
 		Ok(()) | Err(BroadcastError::AlreadyKnown) => Ok(FundingConflict::None),
 		Err(BroadcastError::MissingOrSpentInputs) => Ok(FundingConflict::Fatal),
@@ -558,6 +602,8 @@ mod test {
 			vtxo_id: VtxoId::from(OutPoint::null()),
 			amount: Amount::from_sat(1_000_000),
 			movement_id: MovementId(7),
+			required_confirmations: None,
+			recovery: BoardRecovery::Pending,
 			progress: Progress::Confirming { last_park_error: None },
 		}
 	}
@@ -606,6 +652,24 @@ mod test {
 		assert_eq!(board.funding_tx.as_ref(), Some(&tx));
 		assert_eq!(board.funding_psbt, None);
 		assert_eq!(board.to_broadcast().unwrap(), Some(tx));
+		assert_eq!(board.required_confirmations, None);
+		assert_eq!(board.recovery, BoardRecovery::Pending);
+	}
+
+	#[test]
+	fn board_opening_terms_and_exit_intent_survive_checkpoint_roundtrip() {
+		let mut board = board(None, Some(finalized_psbt()));
+		board.required_confirmations = Some(65_537);
+		for recovery in [
+			BoardRecovery::Registering { attempt: 1 },
+			BoardRecovery::RegistrationFailed { attempt: 1, failure: BoardRegistrationFailure::RegistrationUnconfirmed },
+			BoardRecovery::ExitSelected { failure: BoardRegistrationFailure::RegistrationUnconfirmed },
+			BoardRecovery::ExitSelected { failure: BoardRegistrationFailure::ServerUnavailable },
+		] {
+			board.recovery = recovery;
+			let restored: Board = serde_json::from_slice(&serde_json::to_vec(&board).unwrap()).unwrap();
+			assert_eq!(restored, board);
+		}
 	}
 
 	/// Boards are written with `funding_psbt` only, as BIP-174 hex.

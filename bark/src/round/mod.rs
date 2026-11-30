@@ -2,6 +2,11 @@
 //! Round State Machine
 //!
 
+mod availability;
+mod recovery;
+pub use recovery::ForceExitPreview;
+pub use availability::{RoundSpendSnapshot, RoundSpendableBalance};
+
 use std::collections::HashMap;
 use std::fmt;
 use std::iter;
@@ -191,7 +196,12 @@ impl fmt::Display for RoundFlowKind {
 //
 //TODO(stevenroose) move the id in here and have the state persist itself with the wallet
 // to have better control. this way we can touch db before we sent forfeit sigs
+#[derive(Clone)]
 pub struct RoundState {
+	/// Explicit new-format proof of an accepted, unissued scheduled participation.
+	/// Legacy and ambiguous submissions default to false.
+	pub(crate) scheduled_waiting: bool,
+
 	/// Round is fully done
 	pub(crate) done: bool,
 
@@ -225,6 +235,7 @@ impl RoundState {
 		movement_id: Option<MovementId>,
 	) -> Self {
 		Self {
+			scheduled_waiting: false,
 			participation,
 			movement_id,
 			flow: RoundFlowState::InteractivePending,
@@ -241,6 +252,7 @@ impl RoundState {
 		movement_id: Option<MovementId>,
 	) -> Self {
 		Self {
+			scheduled_waiting: false,
 			participation,
 			movement_id,
 			flow: RoundFlowState::NonInteractivePending { unlock_hash, scheduled_height },
@@ -250,9 +262,23 @@ impl RoundState {
 		}
 	}
 
+	/// A newly accepted future participation can wait without reserving payment
+	/// inputs. A height alone never grants this permission to legacy records.
+	pub fn is_scheduled_waiting(&self) -> bool {
+		self.scheduled_waiting && !self.done && !self.sent_forfeit_sigs
+			&& !self.participation.inputs.is_empty() && self.movement_id.is_some()
+			&& self.new_vtxos.is_empty()
+			&& matches!(self.flow, RoundFlowState::NonInteractivePending { scheduled_height: Some(_), .. })
+	}
+
 	/// Our participation in this round
 	pub fn participation(&self) -> &RoundParticipation {
 		&self.participation
+	}
+
+	/// The movement owned by this persisted round, if one was created.
+	pub fn movement_id(&self) -> Option<MovementId> {
+		self.movement_id
 	}
 
 	/// The lifecycle phase this participation is in
@@ -373,6 +399,14 @@ impl RoundState {
 		if remaining.len() == self.participation.inputs.len() {
 			return Ok(Some(self.participation.clone()));
 		}
+		if let Some(mid) = self.movement_id {
+			let movement = wallet.inner.db.get_movement_by_id(mid).await?;
+			anyhow::ensure!(
+				!movement.metadata.contains_key("keychat_refresh_safety_version"),
+				"identified refresh requires its original authorization owner to requote"
+			);
+		}
+
 		if !self.is_self_refresh(wallet).await? {
 			warn!("Round participation pays an output this wallet doesn't own; \
 				refusing to shrink it, as that would redirect the payment",
@@ -466,6 +500,14 @@ impl RoundState {
 		wallet: &Wallet,
 		scheduled_height: Option<BlockHeight>,
 	) -> anyhow::Result<RoundStatus> {
+		if let Some(mid) = self.movement_id {
+			let movement = wallet.inner.db.get_movement_by_id(mid).await?;
+			anyhow::ensure!(
+				!movement.metadata.contains_key("keychat_refresh_safety_version"),
+				"identified refresh requires its original authorization owner to requote"
+			);
+		}
+
 		let submitted = match self.movement_id {
 			Some(mid) => {
 				// Check if the round participation was already replaced by a new one.
@@ -502,7 +544,7 @@ impl RoundState {
 				},
 			};
 
-			let resubmitted = wallet.join_delegated_round_inner(
+			let resubmitted = wallet.join_delegated_round_inner_locked(
 				shrunk, self.movement_id, scheduled_height,
 			).await.context("failed to re-delegate round participation")?;
 			info!("Re-delegated round participation as #{} without its {} lost input(s)",
@@ -529,6 +571,14 @@ impl RoundState {
 	/// Returns false when nothing usable remains.
 	async fn lock_inputs_and_shrink(&mut self, wallet: &Wallet) -> anyhow::Result<bool> {
 		let holder = self.movement_id.map(VtxoLockHolder::from);
+		if let Some(mid) = self.movement_id {
+			let movement = wallet.inner.db.get_movement_by_id(mid).await?;
+			if movement.metadata.contains_key("keychat_refresh_safety_version") {
+				let ids = self.participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+				wallet.lock_vtxos(&ids, holder).await?;
+				return Ok(true);
+			}
+		}
 		let unavailable = wallet.lock_available_vtxos(
 			&self.participation.inputs, holder.clone(),
 		).await?;
@@ -700,6 +750,28 @@ impl RoundState {
 	/// When success or failure is returned, the round state can be eliminated
 	//TODO(stevenroose) make RoundState manage its own db record
 	pub async fn sync(&mut self, wallet: &Wallet) -> anyhow::Result<RoundStatus> {
+		self.sync_identified(wallet, None).await
+	}
+
+	async fn sync_identified(&mut self, wallet: &Wallet, round_id: Option<RoundStateId>) -> anyhow::Result<RoundStatus> {
+		anyhow::ensure!(!self.is_scheduled_waiting() || round_id.is_some(), "scheduled progress requires its durable round identity");
+		let _guard = wallet.refresh_recovery_lock().await?;
+		if self.is_scheduled_waiting() {
+			let movement = wallet.inner.db.get_movement_by_id(self.movement_id.context("scheduled movement missing")?).await?;
+			if movement.metadata.get("keychat_refresh_exit_intent").and_then(|v| v.as_bool()) == Some(true) {
+				self.flow = RoundFlowState::Canceled;
+				return Ok(RoundStatus::Canceled);
+			}
+			let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+			let next = movement.metadata.get("keychat_scheduled_next_check").and_then(|v| v.as_u64()).unwrap_or(0);
+			let mut locally_consumed = false;
+			for input in &self.participation.inputs {
+				locally_consumed |= matches!(wallet.get_vtxo_by_id(input.id()).await?.state, crate::vtxo::VtxoState::Spent | crate::vtxo::VtxoState::Exited);
+			}
+			if now < next && !locally_consumed && wallet.chain().tip().await? < self.scheduled_height().context("scheduled height missing")? {
+				return Ok(RoundStatus::Pending);
+			}
+		}
 		match self.flow {
 			RoundFlowState::Finished { ref funding_tx, .. } if self.done => {
 				Ok(RoundStatus::Confirmed {
@@ -747,42 +819,67 @@ impl RoundState {
 			},
 
 			RoundFlowState::NonInteractivePending { unlock_hash, scheduled_height } => {
-				// A pending participation does not lock its inputs either, and
-				// the server drops one as soon as one input is consumed, which
-				// kills the refresh of the others. Resubmit them before we ask
-				// about a participation the server no longer holds.
-				//
-				// NB: only while some inputs remain. Losing every input is
-				// indistinguishable from this participation's own round
-				// consuming them, so progress_delegated handles that case.
-				//
-				// Only record the decision here; the next sync carries it out.
-				// Read-only: a pending participation must not claim an input
-				// an interactive registration can still take.
-				let holder = self.movement_id.map(VtxoLockHolder::from);
-				let lost = wallet.unavailable_vtxos(&self.participation.inputs, holder).await?;
-				if !lost.is_empty() && lost.len() < self.participation.inputs.len() {
-					info!("Delegated round participation lost {} of its {} input(s); \
-						re-delegating the rest", lost.len(), self.participation.inputs.len(),
-					);
-					self.flow = RoundFlowState::Redelegating { scheduled_height };
-					return Ok(RoundStatus::Pending);
+				let mut progress = progress_delegated(
+					wallet, &self.participation, unlock_hash, scheduled_height,
+					self.sent_forfeit_sigs, self.movement_id,
+					&mut self.scheduled_waiting, round_id,
+				).await;
+				if matches!(progress, Ok(HarkProgressResult::RoundPending)) && self.is_scheduled_waiting() {
+					let mut inputs = Vec::with_capacity(self.participation.inputs.len());
+					for input in &self.participation.inputs { inputs.push(wallet.get_vtxo_by_id(input.id()).await?); }
+					wallet.reconcile_refresh_candidate_server_states(&inputs).await?;
+					let mut consumed = false;
+					for input in &self.participation.inputs {
+						consumed |= matches!(wallet.get_vtxo_by_id(input.id()).await?.state, crate::vtxo::VtxoState::Spent | crate::vtxo::VtxoState::Exited);
+					}
+					if consumed {
+						// Read the participation again after authenticated input-state
+						// evidence: all inputs may have been consumed by its own round.
+						progress = progress_delegated(wallet, &self.participation, unlock_hash, scheduled_height, self.sent_forfeit_sigs, self.movement_id, &mut self.scheduled_waiting, round_id).await;
+						if matches!(progress, Ok(HarkProgressResult::RoundPending)) {
+							let movement = self.movement_id.context("scheduled movement missing")?;
+							wallet.inner.movements.patch_metadata(movement, &serde_json::json!({"keychat_scheduled_refresh_invalidated": true})).await?;
+							persist_round_failure(wallet, &self.participation, self.movement_id).await?;
+							self.flow = RoundFlowState::Canceled;
+							info!("ArkRefresh event=schedule_invalidated movement={} reason=input_consumed target_height={:?} inputs={}", movement, scheduled_height, self.participation.inputs.len());
+							// Replacement belongs to the original Core authorization
+							// owner, never to an unconditionally resubmitting daemon.
+							return Ok(RoundStatus::Canceled);
+						}
+					}
 				}
-
-				match progress_delegated(
-					wallet, &self.participation, self.movement_id, unlock_hash, scheduled_height,
-					self.sent_forfeit_sigs,
-				).await {
-					Ok(HarkProgressResult::RoundPending) => Ok(RoundStatus::Pending),
+				match progress {
+					Ok(HarkProgressResult::RoundPending) => {
+						if self.is_scheduled_waiting() {
+							let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+							let next = now.saturating_add(6 * 60 * 60);
+							let movement = self.movement_id.context("scheduled movement missing")?;
+							let mut metadata = serde_json::json!({"keychat_scheduled_next_check": next});
+							// Only a successful pending reply after the target starts the
+							// diagnostic grace period. Errors and future waiting do not.
+							if wallet.chain().last_observed_tip().await.zip(scheduled_height).is_some_and(|(tip, target)| tip >= target) {
+								let original = wallet.inner.db.get_movement_by_id(movement).await?;
+								let since = original.metadata.get("keychat_scheduled_due_pending_since").and_then(|v| v.as_u64()).unwrap_or(now);
+								metadata["keychat_scheduled_due_pending_since"] = serde_json::json!(since);
+								metadata["keychat_scheduled_due_pending_checked"] = serde_json::json!(now);
+							}
+							wallet.inner.movements.patch_metadata(movement, &metadata).await?;
+							info!("ArkRefresh event=schedule_waiting movement={:?} target_height={:?} inputs={} next_check_at={}", self.movement_id, scheduled_height, self.participation.inputs.len(), next);
+						}
+						Ok(RoundStatus::Pending)
+					},
+					// We don't lock inputs on delegated rounds, so if we don't find it,
+					// we just mark the refresh movement as failed
 					Ok(HarkProgressResult::RoundNotFound) => {
 						// Inputs are only locked once the round is issued, so this
 						// unlock is a no-op for a participation that never got that far.
 						// TODO: if the funding tx never confirms and/or double spends, consider an
 						//  auto-exit.
 						info!("Server reports round participation not found (no forfeits sent)");
-						wallet.unlock_vtxos(
-							&self.participation.inputs, self.movement_id.map(|m| m.into()),
-						).await.context("failed to unlock delegated round inputs")?;
+						if self.is_scheduled_waiting() {
+							wallet.inner.movements.patch_metadata(self.movement_id.context("scheduled movement missing")?, &serde_json::json!({"keychat_scheduled_refresh_invalidated": true})).await?;
+							info!("ArkRefresh event=schedule_invalidated movement={:?} reason=server_not_found target_height={:?}", self.movement_id, scheduled_height);
+						}
 						self.flow = RoundFlowState::Failed {
 							error: "server reports round participation not found".into(),
 						};
@@ -811,6 +908,7 @@ impl RoundState {
 						).await.context("failed to store successful round in DB!")?;
 
 						self.done = true;
+						info!("ArkRefresh event=round_settled movement={:?} target_height={:?} inputs={}", self.movement_id, scheduled_height, self.participation.inputs.len());
 
 						Ok(RoundStatus::Confirmed { funding_txid })
 					},
@@ -850,7 +948,7 @@ impl RoundState {
 
 				match hark_vtxo_swap(
 					wallet, &self.participation, &mut self.new_vtxos, &funding_tx, unlock_hash,
-					self.sent_forfeit_sigs,
+					self.sent_forfeit_sigs, self.movement_id,
 				).await {
 					Ok(()) => {
 						persist_round_success(
@@ -896,6 +994,7 @@ impl RoundState {
 	/// Returns the input VTXOs that are locked in this round, but only
 	/// if no output VTXOs were issued yet.
 	pub fn locked_pending_inputs(&self) -> &[Vtxo<Full>] {
+		if self.is_scheduled_waiting() { return &[]; }
 		//TODO(stevenroose) consider if we can't just drop the state after forfeit exchange
 		match self.flow {
 			// These are candidates, not a claim that the inputs are locked: a
@@ -929,7 +1028,7 @@ impl RoundState {
 	///
 	/// This becomes zero once the new round VTXOs are unlocked.
 	pub fn pending_balance(&self) -> Amount {
-		if self.done {
+		if self.done || self.is_scheduled_waiting() {
 			return Amount::ZERO;
 		}
 
@@ -954,6 +1053,7 @@ impl RoundState {
 ///
 /// This tracks the progress of the interactive part of the round, from
 /// waiting to start until finishing either succesfully or with a failure.
+#[derive(Clone)]
 pub enum RoundFlowState {
 	/// We don't do flow and we just wait for the round to finish
 	NonInteractivePending {
@@ -1002,6 +1102,7 @@ pub enum RoundFlowState {
 ///
 /// For each attempt that we participate in, we keep the state of our concrete
 /// participation.
+#[derive(Clone)]
 pub enum AttemptState {
 	AwaitingAttempt,
 	AwaitingUnsignedVtxoTree {
@@ -1189,6 +1290,59 @@ async fn hark_cosign_leaf(
 /// NB all the actions in this function are idempotent, meaning that the server
 /// allows them to be done multiple times. this means that if this function calls
 /// fails, it's safe to just call it again at a later time
+async fn wait_hark_forfeit_response<T, E: Into<anyhow::Error>>(
+	stop: &tokio_util::sync::CancellationToken,
+	response: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, HarkForfeitError> {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	let polled = AtomicBool::new(false);
+	tokio::pin!(response);
+	tokio::select! {
+		biased;
+		_ = stop.cancelled() => {
+			let error = anyhow!("Hark forfeit response wait interrupted");
+			if polled.load(Ordering::Acquire) { Err(HarkForfeitError::SentForfeits(error)) }
+			else { Err(HarkForfeitError::Err(error)) }
+		},
+		result = std::future::poll_fn(|cx| {
+			polled.store(true, Ordering::Release);
+			response.as_mut().poll(cx)
+		}) => result.map_err(|error| HarkForfeitError::SentForfeits(error.into().context("forfeit vtxos call failed"))),
+	}
+}
+
+async fn checkpointed_hark_forfeit_response<T, E: Into<anyhow::Error>>(
+	wallet: &Wallet,
+	movement_id: Option<MovementId>,
+	response: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, HarkForfeitError> {
+	// Persist before polling the RPC, including its cancellation window. This
+	// flag is monotonic and independent of a round row that may later disappear.
+	if let Some(mid) = movement_id {
+		wallet.inner.movements.patch_metadata(mid, &serde_json::json!({
+			"keychat_refresh_forfeit_started": true,
+		})).await.context("persist forfeit send boundary").map_err(HarkForfeitError::Err)?;
+	}
+	let stop = wallet.inner.hark_lifecycle.token();
+	wait_hark_forfeit_response(&stop, response).await
+}
+async fn persist_hark_sent_checkpoint(
+	db: &dyn crate::persist::BarkPersister,
+	state: &mut StoredRoundState,
+	mut before: RoundState,
+	lifecycle: &crate::hark_lifecycle::HarkLifecycle,
+) -> anyhow::Result<()> {
+	if before.sent_forfeit_sigs || !state.state().sent_forfeit_sigs { return Ok(()); }
+	// Keep the original round ID and only promote the required flag.
+	before.sent_forfeit_sigs = true;
+	*state.state_mut() = before;
+	if let Err(error) = db.update_round_state(state).await {
+		lifecycle.persistence_failed();
+		return Err(error.context("persist original Hark sent-forfeit checkpoint"));
+	}
+	Ok(())
+}
+
 async fn hark_vtxo_swap(
 	wallet: &Wallet,
 	participation: &RoundParticipation,
@@ -1196,6 +1350,7 @@ async fn hark_vtxo_swap(
 	funding_tx: &Transaction,
 	unlock_hash: UnlockHash,
 	sent_forfeit_sigs: bool,
+	movement_id: Option<MovementId>,
 ) -> Result<(), HarkForfeitError> {
 	let (mut srv, _) = wallet.require_server().await.map_err(HarkForfeitError::Err)?;
 
@@ -1277,11 +1432,12 @@ async fn hark_vtxo_swap(
 		))
 	}
 
-	let preimage = srv.client.forfeit_vtxos(protos::ForfeitVtxosRequest {
-		forfeit_bundles: forfeit_bundles.iter().map(|b| b.serialize()).collect(),
-	}).await
-		.context("forfeit vtxos call failed")
-		.map_err(HarkForfeitError::SentForfeits)?
+	// Capture this generation; replacing it cannot revive an old response wait.
+	let preimage = checkpointed_hark_forfeit_response(wallet, movement_id,
+		srv.client.forfeit_vtxos(protos::ForfeitVtxosRequest {
+			forfeit_bundles: forfeit_bundles.iter().map(|b| b.serialize()).collect(),
+		})
+	).await?
 		.into_inner().unlock_preimage.as_slice().try_into()
 		.context("invalid preimage length")
 		.map_err(HarkForfeitError::SentForfeits)?;
@@ -1507,10 +1663,12 @@ enum HarkProgressResult {
 async fn progress_delegated(
 	wallet: &Wallet,
 	participation: &RoundParticipation,
-	movement_id: Option<MovementId>,
 	unlock_hash: UnlockHash,
 	scheduled_height: Option<BlockHeight>,
 	sent_forfeit_sigs: bool,
+	movement_id: Option<MovementId>,
+	scheduled_waiting: &mut bool,
+	round_id: Option<RoundStateId>,
 ) -> Result<HarkProgressResult, HarkForfeitError> {
 	let (mut srv, ark_info) = wallet.require_server().await.map_err(HarkForfeitError::Err)?;
 
@@ -1530,6 +1688,15 @@ async fn progress_delegated(
 			));
 		},
 	};
+	if *scheduled_waiting && resp.status != protos::RoundParticipationStatus::RoundPartPending as i32 {
+		wallet.inner.db.pause_scheduled_round(
+			round_id.context("scheduled round identity missing").map_err(HarkForfeitError::Err)?,
+			movement_id.context("scheduled movement missing").map_err(HarkForfeitError::Err)?,
+		).await.map_err(HarkForfeitError::Err)?;
+		*scheduled_waiting = false;
+		info!("ArkRefresh event=waiting_revoked movement={:?} server_status={} target_height={:?} reason=non_pending_status", movement_id, resp.status, scheduled_height);
+	}
+
 	let status = protos::RoundParticipationStatus::try_from(resp.status)
 		.context("unknown status from server")
 		.map_err(HarkForfeitError::Err)	?;
@@ -1563,19 +1730,14 @@ async fn progress_delegated(
 
 	// Check the confirmation status of the funding tx
 	let confirmed = check_funding_tx_confirmations(wallet, funding_txid, &funding_tx).await
-		.context("checking funding tx confirmations")
-		.map_err(HarkForfeitError::Err)?;
-
-	// The server has issued the round and its funding tx is in our mempool or a
-	// block: the server no longer accepts these inputs, so hold them like the
-	// inputs of an interactive round before we forfeit them below. The lock
-	// is forced: a recovered wallet can hold the inputs in any state, even
-	// imported as Spent.
-	let input_ids = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
-	wallet.inner.db.steal_lock(&input_ids, movement_id.map(|m| m.into())).await
-		.context("failed to lock inputs of issued delegated round")
-		.map_err(HarkForfeitError::Err)?;
-
+		.context("checking funding tx confirmations").map_err(HarkForfeitError::Err)?;
+	if let (Some(id), Some(movement)) = (round_id, movement_id) {
+		let m = wallet.inner.db.get_movement_by_id(movement).await.map_err(HarkForfeitError::Err)?;
+		if m.metadata.get("keychat_scheduled_refresh_waiting").and_then(|v| v.as_bool()) == Some(true) {
+			wallet.inner.db.activate_scheduled_round(id, movement).await.map_err(HarkForfeitError::Err)?;
+			info!("ArkRefresh event=round_activated movement={} target_height={:?} inputs={} reason=funding_verified", movement, scheduled_height, participation.inputs.len());
+		}
+	}
 	if !confirmed {
 		return Ok(HarkProgressResult::FundingTxUnconfirmed { funding_txid });
 	}
@@ -1603,6 +1765,7 @@ async fn progress_delegated(
 	// exitability check above on the next attempt.
 	hark_vtxo_swap(
 		wallet, participation, &mut new_vtxos, &funding_tx, unlock_hash, sent_forfeit_sigs,
+		movement_id,
 	).await.map_err(|e| match e {
 		HarkForfeitError::Err(e) =>
 			HarkForfeitError::Err(e.context("error forfeiting hArk VTXOs")),
@@ -2104,37 +2267,63 @@ impl Wallet {
 		movement_kind: Option<RoundMovement>,
 		scheduled_height: Option<BlockHeight>,
 	) -> anyhow::Result<StoredRoundState<Unlocked>> {
-		check_nb_inputs(&participation)?;
-		// The inputs are only locked once an attempt starts, so like an
-		// interactive registration this one just needs them spendable.
-		// Pending participations over the same inputs stand: the server drops
-		// the ones it holds when it stores this submission, and they notice
-		// on their next sync.
-		let input_ids = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
-		self.check_inputs_spendable(&input_ids).await?;
+		self.join_delegated_round_identified(participation, movement_kind, scheduled_height, None).await
+	}
 
-		let movement = if let Some(kind) = movement_kind {
-			Some(self.inner.movements.new_guarded_movement_with_update(
-				Subsystem::ROUND,
-				kind.to_string(),
-				OnDropStatus::Failed,
-				participation.to_movement_update()?,
-			).await?)
+	/// Attach caller authorization atomically to the original movement, before any RPC.
+	pub async fn join_delegated_round_identified(
+		&self, participation: RoundParticipation, movement_kind: Option<RoundMovement>,
+		scheduled_height: Option<BlockHeight>, operation_id: Option<&str>,
+	) -> anyhow::Result<StoredRoundState<Unlocked>> {
+		// Creation and the false -> started send boundary share the same
+		// admission as recovery/exit; reconciliation must not cancel a sender
+		// that is still preparing its original RPC.
+		let _guard = self.refresh_recovery_lock().await?;
+		// A canceled preparation must retain exact terms and proof that no
+		// submission RPC began, even before input registration or locking.
+		let mut update = participation.to_movement_update()?.metadata([
+			("keychat_refresh_safety_version".to_owned(), serde_json::json!(1)),
+			("keychat_refresh_forfeit_started".to_owned(), serde_json::json!(false)),
+			("keychat_refresh_rpc_started".to_owned(), serde_json::json!(false)),
+			("delegated_participation".to_owned(), serde_json::json!(&participation)),
+			("scheduled_height".to_owned(), serde_json::json!(scheduled_height)),
+			("keychat_scheduled_refresh".to_owned(), serde_json::json!(scheduled_height.is_some() && operation_id.is_some())),
+		]);
+		if let Some(id) = operation_id {
+			anyhow::ensure!(!id.is_empty(), "empty refresh authorization id");
+			update = update.metadata([
+				("keychat_refresh_operation".to_owned(), serde_json::json!(id)),
+			]);
+		}
+		let kind = movement_kind.unwrap_or(RoundMovement::Refresh).to_string();
+		let mut movement = if let Some(operation_id) = operation_id {
+			let id = self.inner.movements.get_or_create_movement_with_action(
+				Subsystem::ROUND, kind, &format!("keychat-refresh:{operation_id}"), update,
+			).await?;
+			let persisted = self.inner.db.get_movement_by_id(id).await?;
+			if persisted.status != MovementStatus::Pending ||
+				persisted.metadata.get("keychat_refresh_rpc_started").and_then(|v| v.as_bool()) != Some(false) {
+				return Err(crate::RefreshSubmissionRecoveryRequired { movement_id: id }.into());
+			}
+			crate::movement::manager::MovementGuard::new(id, self.inner.movements.clone(), OnDropStatus::Failed)
 		} else {
-			None
+			// Reuse the atomic creation writer without assigning automatic
+			// authorization. Every manual invocation gets its own movement.
+			let action_id = format!("keychat-refresh-manual:{}", rand::random::<[u8; 32]>().as_hex());
+			let id = self.inner.movements.get_or_create_movement_with_action(
+				Subsystem::ROUND, kind, &action_id, update,
+			).await?;
+			crate::movement::manager::MovementGuard::new(id, self.inner.movements.clone(), OnDropStatus::Failed)
 		};
-		let movement_id = movement.as_ref().map(|m| m.id());
-
-		match self.join_delegated_round_inner(participation, movement_id, scheduled_height).await {
-			Ok(state) => {
-				if let Some(mut m) = movement {
-					m.stop();
-				}
-				Ok(state)
-			},
+		let movement_id = movement.id();
+		// Cancellation may happen after remote acceptance. Keep the durable
+		// movement pending until rejection or round completion is established.
+		movement.stop();
+		match self.join_delegated_round_inner_locked(participation, Some(movement_id), scheduled_height).await {
+			Ok(state) => Ok(state),
 			Err(e) => {
-				if let Some(mut m) = movement {
-					m.fail().await.context("error marking movement as failed")?;
+				if e.downcast_ref::<crate::RefreshSubmissionRecoveryRequired>().is_none() {
+					movement.fail().await.context("error marking movement as failed")?;
 				}
 				Err(e)
 			},
@@ -2151,16 +2340,41 @@ impl Wallet {
 		self.join_delegated_round(participation, movement_kind, None).await
 	}
 
+	/// Join the next delegated round using a movement owned by the caller.
+	///
+	/// Maintenance refresh retries use this entry point so a rejected input can
+	/// be removed and resubmitted without creating a second user-visible
+	/// movement for the same logical refresh.
+	pub(crate) async fn join_next_round_delegated_with_movement(
+		&self,
+		participation: RoundParticipation,
+		movement_id: MovementId,
+	) -> anyhow::Result<StoredRoundState<Unlocked>> {
+		let _guard = self.refresh_recovery_lock().await?;
+		self.join_delegated_round_inner_locked(participation, Some(movement_id), None).await
+	}
+
 	/// Join a round in delegated mode.
 	///
 	/// When `scheduled_height` is set, the server won't include the participation in a round
 	/// before the chain tip reaches it. When `None`, it is eligible for the next round.
-	async fn join_delegated_round_inner(
+	async fn join_delegated_round_inner_locked(
 		&self,
 		participation: RoundParticipation,
 		movement_id: Option<MovementId>,
 		scheduled_height: Option<BlockHeight>,
 	) -> anyhow::Result<StoredRoundState<Unlocked>> {
+		check_nb_inputs(&participation)?;
+		let movement_id = movement_id.context("delegated round requires a durable movement")?;
+		let persisted = self.inner.db.get_movement_by_id(movement_id).await?;
+		if persisted.status != MovementStatus::Pending
+			|| persisted.metadata.get("keychat_refresh_exit_intent").and_then(|v| v.as_bool()) == Some(true)
+			|| persisted.metadata.get("keychat_refresh_forfeit_started").and_then(|v| v.as_bool()) == Some(true)
+			|| persisted.metadata.contains_key("delegated_round_state")
+			|| (persisted.metadata.get("keychat_refresh_rpc_started").and_then(|v| v.as_bool()) == Some(true)
+				&& persisted.metadata.get("refresh_submission_rejected").and_then(|v| v.as_bool()) != Some(true)) {
+			return Err(crate::RefreshSubmissionRecoveryRequired { movement_id }.into());
+		}
 		let (mut srv, _) = self.require_server().await?;
 
 		// Get mailbox identifier for VTXO delivery
@@ -2195,32 +2409,69 @@ impl Wallet {
 			})
 			.collect::<Vec<_>>();
 
-		// Submit participation to server and get unlock_hash
-		let resp = srv.client.submit_round_participation(protos::RoundParticipationRequest {
-			input_vtxos,
-			vtxo_requests,
-			unblinded_mailbox_id: Some(unblinded_mailbox_id.serialize()),
-			scheduled_height: scheduled_height.map(|h| h.into()),
-		}).await.context("error submitting round participation to server")?.into_inner();
+		let ids = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+		// Persist exact terms before obtaining inputs. A crash at either step
+		// leaves a scoped pending movement, never spendable ambiguous funds.
+		self.inner.movements.patch_metadata(movement_id, &serde_json::json!({
+			"refresh_submission_rejected": false,
+			"delegated_participation": &participation,
+			"scheduled_height": scheduled_height,
+		})).await?;
+		self.lock_vtxos(&ids, Some(movement_id.into())).await?;
 
-		let unlock_hash = UnlockHash::from_bytes(resp.unlock_hash)
-			.context("invalid unlock hash from server")?;
+		// Persist the send boundary before the RPC. Missing/true is never proof
+		// of non-submission, even when the caller times out.
+		self.inner.movements.patch_metadata(movement_id, &serde_json::json!({
+			"keychat_refresh_rpc_started": true,
+		})).await.map_err(|_| crate::RefreshSubmissionRecoveryRequired { movement_id })?;
+		// From this point every uncertain result must keep the reservation.
+		let submitted = async {
+			let resp = srv.client.submit_round_participation(protos::RoundParticipationRequest {
+				input_vtxos,
+				vtxo_requests,
+				unblinded_mailbox_id: Some(unblinded_mailbox_id.serialize()),
+				scheduled_height: scheduled_height.map(BlockHeight::to_u32),
+			}).await.context("error submitting round participation to server")?.into_inner();
 
-		let state = RoundState::new_delegated(
-			participation, unlock_hash, scheduled_height, movement_id,
-		);
+			let unlock_hash = UnlockHash::from_bytes(resp.unlock_hash)
+				.context("invalid unlock hash from server")?;
 
-		info!("Delegated round participation submitted, it will automatically execute \
-			when you next sync your wallet after the round happened \
-			(and has sufficient confirmations).",
-		);
+			let mut state = RoundState::new_delegated(
+				participation, unlock_hash, scheduled_height, Some(movement_id),
+			);
+			state.scheduled_waiting = scheduled_height.is_some()
+				&& persisted.metadata.get("keychat_refresh_operation").and_then(|v| v.as_str()).is_some();
 
-		// NB: the server dropped any older pending participation over one of
-		// these inputs when it accepted this one. Those records stay in place
-		// and settle on their own sync, which keeps this function callable
-		// from a state that is itself being synced.
-		let id = self.inner.db.store_round_state(&state).await?;
-		Ok(StoredRoundState::new(id, state))
+			info!("ArkRefresh event=server_accepted movement={} target_height={:?} inputs={} local_saved=false", movement_id, scheduled_height, state.participation.inputs.len());
+
+			// Retain the server response even if the subsequent round write fails.
+			self.inner.movements.patch_metadata(movement_id, &serde_json::json!({
+				"delegated_round_state": crate::persist::models::SerdeRoundState::from(&state),
+				"keychat_scheduled_refresh_waiting": state.is_scheduled_waiting(),
+				"keychat_scheduled_next_check": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().saturating_add(6 * 60 * 60),
+			})).await?;
+			let id = self.inner.db.store_round_state(&state).await?;
+			info!("ArkRefresh event=checkpoint_saved movement={} target_height={:?} inputs={} waiting={}", movement_id, scheduled_height, state.participation.inputs.len(), state.is_scheduled_waiting());
+			Ok(StoredRoundState::new(id, state))
+		}.await;
+		match submitted {
+			Ok(state) => Ok(state),
+			Err(error) => {
+				warn!("ArkRefresh event=submission_unresolved movement={} target_height={:?} explicit_input_rejection={}", movement_id, scheduled_height, !crate::utils::rejected_vtxos_from_error(&error).is_empty());
+				// A typed input rejection is authoritative non-acceptance. A
+				// timeout, transport error or malformed response is not.
+				if !crate::utils::rejected_vtxos_from_error(&error).is_empty() {
+					self.unlock_vtxos(&ids, Some(movement_id.into())).await
+						.map_err(|_| crate::RefreshSubmissionRecoveryRequired { movement_id })?;
+					self.inner.movements.patch_metadata(movement_id, &serde_json::json!({
+						"refresh_submission_rejected": true,
+					})).await.map_err(|_| crate::RefreshSubmissionRecoveryRequired { movement_id })?;
+					Err(error)
+				} else {
+					Err(crate::RefreshSubmissionRecoveryRequired { movement_id }.into())
+				}
+			}
+		}
 	}
 
 	/// Rebuild a delegated round participation the wallet has no local state
@@ -2286,9 +2537,9 @@ impl Wallet {
 		// state is removed once its outputs are in the wallet, so a replayed
 		// completion message must not resurrect it.
 		for vtxo in output_vtxos.iter() {
-			if self.inner.db.get_wallet_vtxo(vtxo.id()).await?.is_some() {
-				return Ok(());
-			}
+            if let Some(existing) = self.inner.db.get_wallet_vtxo(vtxo.id()).await? {
+                if existing.state != (VtxoState::Locked {holder:None}) { return Ok(()); }
+            }
 		}
 
 		info!("Recovering delegated round participation with unlock hash {}", unlock_hash);
@@ -2378,48 +2629,27 @@ impl Wallet {
 		Ok(())
 	}
 
-	/// Join an already-started round attempt interactively, submitting our
-	/// participation synchronously.
-	///
-	/// Unlike [Wallet::join_next_round] — which stores a pending participation
-	/// and waits for a round to start before submitting inside the round state
-	/// machine — this submits to the in-flight `attempt` right away. This allows
-	/// us to react to any unspendable VTXOs and exclude them from the refresh.
-	pub(crate) async fn join_attempt_interactive(
+	/// Join an in-flight interactive round using a movement owned by the caller.
+	/// Input locks remain attempt-scoped while the movement spans all rejected
+	/// maintenance retries.
+	pub(crate) async fn join_attempt_interactive_with_movement(
 		&self,
 		participation: RoundParticipation,
 		attempt: &RoundAttempt,
-		movement_kind: Option<RoundMovement>,
+		movement_id: MovementId,
 	) -> anyhow::Result<StoredRoundState<Unlocked>> {
-		let movement = if let Some(kind) = movement_kind {
-			Some(self.inner.movements.new_guarded_movement_with_update(
-				Subsystem::ROUND,
-				kind.to_string(),
-				OnDropStatus::Failed,
-				participation.to_movement_update()?,
-			).await?)
-		} else {
-			None
-		};
-		let movement_id = movement.as_ref().map(|m| m.id());
-
+		self.inner.movements.patch_metadata(movement_id, &serde_json::json!({
+			"refresh_submission_rejected": false,
+		})).await?;
 		let input_ids = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
-		self.lock_vtxos(&input_ids, movement_id.map(|m| m.into())).await
+		self.lock_vtxos(&input_ids, Some(movement_id.into())).await
 			.context("error locking input VTXOs")?;
 
-		match self.join_attempt_interactive_inner(participation, attempt, movement_id).await {
-			Ok(state) => {
-				if let Some(mut m) = movement {
-					m.stop();
-				}
-				Ok(state)
-			},
+		match self.join_attempt_interactive_inner(participation, attempt, Some(movement_id)).await {
+			Ok(state) => Ok(state),
 			Err(e) => {
-				self.unlock_vtxos(&input_ids, movement_id.map(|m| m.into())).await
+				self.unlock_vtxos(&input_ids, Some(movement_id.into())).await
 					.context("error unlocking input VTXOs")?;
-				if let Some(mut m) = movement {
-					m.fail().await.context("error marking movement as failed")?;
-				}
 				Err(e)
 			},
 		}
@@ -2503,6 +2733,17 @@ impl Wallet {
 	}
 
 	/// Sync pending rounds that have finished but are waiting for confirmations
+	async fn sync_round_checkpoint(&self, state: &mut StoredRoundState) -> anyhow::Result<RoundStatus> {
+		let _owner = self.inner.hark_lifecycle.begin()?;
+		let before = state.state().clone();
+		let id = state.id();
+		let result = state.state_mut().sync_identified(self, Some(id)).await;
+		if result.is_err() {
+			persist_hark_sent_checkpoint(self.inner.db.as_ref(), state, before, &self.inner.hark_lifecycle).await?;
+		}
+		result
+	}
+
 	pub async fn sync_pending_rounds(&self) -> anyhow::Result<HashMap<RoundStateId, RoundStatus>> {
 		let states = self.pending_round_states().await?;
 		if states.is_empty() {
@@ -2538,7 +2779,7 @@ impl Wallet {
 					},
 				};
 
-				let status = match state.state_mut().sync(self).await {
+				let status = match self.sync_round_checkpoint(&mut state).await {
 					Ok(s) => s,
 					Err(e) => {
 						warn!("Error syncing round: {:#}", e);
@@ -2605,7 +2846,7 @@ impl Wallet {
 			}
 		}
 
-		match state.state_mut().sync(self).await {
+		match self.sync_round_checkpoint(state).await {
 			Err(e) => warn!("Error syncing round #{}: {:#}", state.id(), e),
 			Ok(s) if s.is_final() => {
 				info!("Round #{} finished with result: {:?}", state.id(), s);
@@ -2736,6 +2977,7 @@ impl Wallet {
 					Err(e) => return warn!("Error loading round state #{}: {:#}", state_id, e),
 				};
 
+				if state.state().is_scheduled_waiting() { return; }
 				match state.state_mut().try_cancel(self).await {
 					Ok(true) => {
 						if let Err(e) = self.inner.db.remove_round_state(&state).await {
@@ -2804,7 +3046,7 @@ impl Wallet {
 	{
 		loop {
 			if !state.state().ongoing_participation() {
-				let status = state.state_mut().sync(self).await?;
+				let status = self.sync_round_checkpoint(&mut state).await?;
 				match status {
 					RoundStatus::Failed { error } => bail!("round failed: {}", error),
 					RoundStatus::Canceled => bail!("round canceled"),
@@ -3186,5 +3428,124 @@ mod test {
 
 		let taken = store.take(&key.public_key()).expect("nonces present");
 		assert_eq!(taken.len(), 0);
+	}
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod hark_lifecycle_tests {
+	use super::*;
+	use crate::persist::{BarkPersister, sqlite::SqliteClient};
+	use crate::lock_manager::{LockManager, memory::MemoryLockManager};
+	const KEY: &str = "pw:disposable-hark-checkpoint";
+	fn state() -> RoundState {
+		RoundState { scheduled_waiting: false, done: false, participation: RoundParticipation { inputs: vec![], outputs: vec![], unblinded_mailbox_id: None }, flow: RoundFlowState::InteractivePending, new_vtxos: vec![], sent_forfeit_sigs: false, movement_id: None }
+	}
+	#[tokio::test]
+	async fn scheduled_waiting_checkpoint_reopens_and_legacy_stays_reserved() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("scheduled.sqlite");
+		let mut waiting = state();
+		waiting.movement_id = Some(MovementId(1));
+		waiting.participation.inputs = vec![ark::test_util::VTXO_VECTORS.board_vtxo.clone()];
+		waiting.flow = RoundFlowState::NonInteractivePending {
+			unlock_hash: UnlockHash::hash(&[42; 32]), scheduled_height: Some(100.into()),
+		};
+		assert!(!waiting.is_scheduled_waiting(), "a target height is not acceptance proof");
+		waiting.scheduled_waiting = true;
+		assert!(waiting.is_scheduled_waiting());
+		let db = SqliteClient::open_with_key(&path, KEY).unwrap();
+		let id = db.store_round_state(&waiting).await.unwrap();
+		drop(db);
+		let db = SqliteClient::open_with_key(&path, KEY).unwrap();
+		let stored = db.get_round_state_by_id(id).await.unwrap().unwrap();
+		assert!(stored.state().is_scheduled_waiting());
+		let mut encoded = serde_json::to_value(crate::persist::models::SerdeRoundState::from(&waiting)).unwrap();
+		encoded.as_object_mut().unwrap().remove("scheduled_waiting");
+		let legacy: crate::persist::models::SerdeRoundState = serde_json::from_value(encoded).unwrap();
+		assert!(!RoundState::from(legacy).is_scheduled_waiting());
+		// Existing SQLCipher blobs use MessagePack positional arrays, not JSON
+		// objects. Removing the appended seventh field recreates that format.
+		let mut old_blob = rmp_serde::to_vec(&crate::persist::models::SerdeRoundState::from(&waiting)).unwrap();
+		assert_eq!(old_blob[0], 0x97);
+		assert_eq!(old_blob.pop(), Some(0xc3));
+		old_blob[0] = 0x96;
+		let legacy: crate::persist::models::SerdeRoundState = rmp_serde::from_slice(&old_blob).unwrap();
+		assert!(!RoundState::from(legacy).is_scheduled_waiting());
+		waiting.sent_forfeit_sigs = true;
+		assert!(!waiting.is_scheduled_waiting(), "forfeit evidence always revokes waiting permission");
+	}
+	#[tokio::test]
+	async fn hark_lifecycle_stop_before_rpc_poll_does_not_claim_sent() {
+		let stop = tokio_util::sync::CancellationToken::new(); stop.cancel();
+		let result = wait_hark_forfeit_response(&stop, async { panic!("RPC must not start"); #[allow(unreachable_code)] Ok::<(), anyhow::Error>(()) }).await;
+		assert!(matches!(result, Err(HarkForfeitError::Err(_))));
+	}
+	#[tokio::test]
+	async fn hark_lifecycle_accepted_response_held_persists_original_round_and_new_resource_works() {
+		let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("rounds.sqlite");
+		let db = SqliteClient::open_with_key(&path, KEY).unwrap();
+		let id = db.store_round_state(&state()).await.unwrap();
+		let locks = MemoryLockManager::new();
+		let mut stored = db.get_round_state_by_id(id).await.unwrap().unwrap().lock(locks.try_lock("hark-round").await.unwrap());
+		let before = stored.state().clone();
+		let resource = Arc::new(crate::hark_lifecycle::HarkLifecycle::default());
+		let lease = resource.begin().unwrap(); let token = resource.token();
+		let (accepted, received) = tokio::sync::oneshot::channel();
+		let rpc = tokio::spawn(async move { wait_hark_forfeit_response(&token, async { accepted.send(()).unwrap(); std::future::pending::<Result<(), anyhow::Error>>().await }).await });
+		received.await.unwrap(); resource.stop();
+		assert!(resource.close_result().is_err());
+		assert!(matches!(rpc.await.unwrap(), Err(HarkForfeitError::SentForfeits(_))));
+		stored.state_mut().sent_forfeit_sigs = true;
+		stored.state_mut().done = true; // An unrelated partial mutation must not be promoted.
+		persist_hark_sent_checkpoint(&db, &mut stored, before, &resource).await.unwrap();
+		drop(lease); resource.close_result().unwrap();
+		let old = resource.token(); assert!(old.is_cancelled()); assert!(resource.begin().is_err());
+		drop(stored); drop(db);
+		let reopened = SqliteClient::open_with_key(&path, KEY).unwrap();
+		let recovered = reopened.get_round_state_by_id(id).await.unwrap().unwrap();
+		assert!(recovered.state().sent_forfeit_sigs); assert!(!recovered.state().done);
+		assert_eq!(reopened.get_pending_round_state_ids().await.unwrap(), vec![id]);
+		let fresh = Arc::new(crate::hark_lifecycle::HarkLifecycle::default());
+		let _lease = fresh.begin().unwrap();
+		wait_hark_forfeit_response(&fresh.token(), async { Ok::<_, anyhow::Error>(()) }).await.unwrap();
+		assert!(old.is_cancelled());
+	}
+	#[tokio::test]
+	async fn hark_lifecycle_daemon_read_stop_drops_actual_sqlite_owner() {
+		let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("read-owner.sqlite");
+		let _db = SqliteClient::open_with_key(&path, KEY).unwrap();
+		let connection = rusqlite::Connection::open(&path).unwrap();
+		connection.pragma_update(None, "key", "disposable-hark-checkpoint").unwrap();
+		connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+		let stop = tokio_util::sync::CancellationToken::new(); let signal = stop.clone();
+		let (entered, held) = tokio::sync::oneshot::channel();
+		let read = tokio::spawn(async move {
+			crate::daemon::read_until_shutdown(&signal, async move {
+				let _owner = connection;
+				entered.send(()).unwrap();
+				std::future::pending::<anyhow::Result<()>>().await
+			}).await
+		});
+		held.await.unwrap();
+		let probe = rusqlite::Connection::open(&path).unwrap();
+		probe.pragma_update(None, "key", "disposable-hark-checkpoint").unwrap();
+		probe.busy_timeout(Duration::ZERO).unwrap();
+		assert!(probe.execute_batch("BEGIN IMMEDIATE").is_err());
+		stop.cancel(); assert!(read.await.unwrap().unwrap().is_none());
+		probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+	}
+
+	#[tokio::test]
+	async fn hark_lifecycle_persistence_failure_prevents_clean_close() {
+		let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("rounds.sqlite");
+		let db = SqliteClient::open_with_key(&path, KEY).unwrap(); let id = db.store_round_state(&state()).await.unwrap();
+		let locks = MemoryLockManager::new();
+		let mut stored = db.get_round_state_by_id(id).await.unwrap().unwrap().lock(locks.try_lock("hark-failure").await.unwrap());
+		let before = stored.state().clone(); stored.state_mut().sent_forfeit_sigs = true;
+		// Replace only the disposable fixture path with a directory: every persistence write fails.
+		std::fs::remove_file(&path).unwrap(); std::fs::create_dir(&path).unwrap();
+		let resource = crate::hark_lifecycle::HarkLifecycle::default();
+		assert!(persist_hark_sent_checkpoint(&db, &mut stored, before, &resource).await.is_err());
+		assert!(resource.close_result().is_err());
 	}
 }

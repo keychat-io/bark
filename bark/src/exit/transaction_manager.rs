@@ -390,9 +390,8 @@ impl ExitTransactionManager {
 
 		// One scan covers every input: the bitcoind backend walks blocks from the start height
 		// looking for the whole set at once, so asking per input would walk them once each.
-		#[allow(deprecated)]
 		let spends = self.chain_source
-			.txs_spending_inputs(to_scan.clone(), scan_start).await
+			.scan_confirmed_spends(to_scan.iter().copied(), scan_start).await
 			.map_err(|e| ExitError::TransactionRetrievalFailure {
 				txid: exit_txid, error: e.to_string(),
 			})?;
@@ -851,5 +850,235 @@ mod test {
 		// A confirmed parent is the one case that has to ask the chain. Reaching the unroutable
 		// chain source fails, which is what keeps this from passing by never getting that far.
 		assert!(mgr.find_conflicting_spend(tip, exit).await.is_err());
+	}
+
+	struct ConflictObservation {
+		height: Option<u32>,
+		parent_confirmed: bool,
+		spent: bool,
+		fail: bool,
+		own_confirmed: bool,
+		scan_mempool: bool,
+		second_outspend: Option<(&'static str, &'static str)>,
+		multiple_inputs: bool,
+	}
+
+	impl Default for ConflictObservation {
+		fn default() -> Self {
+			Self {
+				height: Some(100),
+				parent_confirmed: true,
+				spent: true,
+				fail: false,
+				own_confirmed: false,
+				scan_mempool: false,
+				second_outspend: None,
+				multiple_inputs: false,
+			}
+		}
+	}
+
+	/// Exercise the real Esplora outspend decoder: unlike bitcoind's bounded
+	/// scan, it returns a confirmed spender even when it predates the window.
+	async fn esplora_conflict(
+		observation: ConflictObservation,
+	) -> (Result<Vec<OutPoint>, ExitError>, TxStatus, usize) {
+		let ConflictObservation {
+			height,
+			parent_confirmed,
+			spent,
+			fail,
+			own_confirmed,
+			scan_mempool,
+			second_outspend,
+			multiple_inputs,
+		} = observation;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		let parent = OutPoint::new(txid(1), 0);
+		let mut parents = vec![parent];
+		if multiple_inputs {
+			parents.push(OutPoint::new(parent.txid, 1));
+		}
+		let exit = exit_tx(&parents);
+		let inputs = parents.len();
+		let exit_id = exit.compute_txid();
+		let calls = Arc::new(AtomicUsize::new(0));
+		let count = calls.clone();
+		let server = tokio::spawn(async move {
+			loop {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = [0; 4096];
+				let n = socket.read(&mut request).await.unwrap();
+				let request = String::from_utf8_lossy(&request[..n]);
+				let path = request.split_whitespace().nth(1).unwrap();
+				let mut code = "200 OK";
+				let body = if path == "/block-height/0" {
+					bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+						.block_hash()
+						.to_string()
+				} else if path.contains("/outspend/") {
+					let nth = count.fetch_add(1, Ordering::SeqCst);
+					if fail {
+						code = "400 Bad Request";
+						"unavailable".into()
+					} else if let Some((status, body)) = second_outspend.filter(|_| {
+						nth >= inputs && (!multiple_inputs || path.ends_with("/outspend/1"))
+					}) {
+						code = status;
+						body.into()
+					} else {
+						let status = if scan_mempool && nth > 0 {
+							serde_json::json!({"confirmed":false})
+						} else if let Some(height) = height {
+							serde_json::json!({"confirmed":true,"block_height":height,"block_hash":block(height).hash,"block_time":1})
+						} else {
+							serde_json::json!({"confirmed":false})
+						};
+						serde_json::json!({"spent":spent,"txid":txid(2),"vin":0,"status":status})
+							.to_string()
+					}
+				} else if path == format!("/tx/{exit_id}") {
+					if own_confirmed {
+						serde_json::json!({"txid":exit_id,"version":2,"locktime":0,"vin":[],"vout":[],"size":0,"weight":0,"fee":0,"status":{"confirmed":true,"block_height":100,"block_hash":block(100).hash,"block_time":1}}).to_string()
+					} else {
+						code = "404 Not Found";
+						"not found".into()
+					}
+				} else {
+					panic!("unexpected route: {path}")
+				};
+				let response = format!(
+					"HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+					body.len()
+				);
+				socket.write_all(response.as_bytes()).await.unwrap();
+			}
+		});
+		let chain = ChainSource::new(
+			crate::chain::ChainSourceSpec::Esplora { url },
+			Network::Regtest,
+			None,
+			#[cfg(feature = "socks5-proxy")]
+			None,
+		)
+		.await
+		.unwrap();
+		let (path, _connection) = in_memory_db();
+		let mut manager = ExitTransactionManager::new(
+			Arc::new(SqliteClient::open(path).unwrap()),
+			Arc::new(chain),
+		)
+		.unwrap();
+		manager.track_exit_tx(exit).await.unwrap();
+		manager.status.insert(
+			parent.txid,
+			if parent_confirmed {
+				confirmed(50)
+			} else {
+				TxStatus::Mempool
+			},
+		);
+		let result = manager
+			.find_conflicting_spend(BlockHeight::new(200), exit_id)
+			.await;
+		let status = manager.status[&exit_id].clone();
+		server.abort();
+		(result, status, calls.load(Ordering::SeqCst))
+	}
+
+	#[tokio::test]
+	async fn esplora_conflict_respects_actual_height_and_inclusive_scan_boundary() {
+		for height in [100, 193, 194, 195] {
+			let (result, _, calls) = esplora_conflict(ConflictObservation {
+				height: Some(height),
+				..Default::default()
+			})
+			.await;
+			let expected = if height < 194 {
+				vec![OutPoint::new(txid(1), 0)]
+			} else {
+				vec![]
+			};
+			assert_eq!(result.unwrap(), expected, "height {height}");
+			assert_eq!(calls, 2, "confirmed-spent gate followed by the scan");
+		}
+	}
+
+	#[tokio::test]
+	async fn esplora_conflict_keeps_unknown_recent_and_unspent_exits_running() {
+		for observation in [
+			ConflictObservation {
+				height: None,
+				..Default::default()
+			},
+			ConflictObservation {
+				spent: false,
+				..Default::default()
+			},
+			ConflictObservation {
+				parent_confirmed: false,
+				..Default::default()
+			},
+			ConflictObservation {
+				scan_mempool: true,
+				..Default::default()
+			},
+		] {
+			let (result, _, _) = esplora_conflict(observation).await;
+			assert!(result.unwrap().is_empty());
+		}
+		assert!(esplora_conflict(ConflictObservation {
+			fail: true,
+			..Default::default()
+		})
+		.await
+		.0
+		.is_err());
+	}
+
+	#[tokio::test]
+	async fn esplora_conflict_requires_complete_second_outspend() {
+		for second_outspend in [
+			("404 Not Found", "not found"),
+			("200 OK", r#"{"spent":false}"#),
+			("200 OK", r#"{"spent":true,"status":{"confirmed":false}}"#),
+			("200 OK", r#"{"spent":true}"#),
+			("200 OK", r#"{"spent":true,"status":{"confirmed":true}}"#),
+			("400 Bad Request", "unavailable"),
+		] {
+			let (result, _, calls) = esplora_conflict(ConflictObservation {
+				second_outspend: Some(second_outspend),
+				..Default::default()
+			})
+			.await;
+			assert!(result.is_err(), "{second_outspend:?}: {result:?}");
+			assert_eq!(calls, 2);
+		}
+	}
+
+	#[tokio::test]
+	async fn esplora_conflict_cannot_end_an_exit_when_one_of_its_inputs_is_unknown() {
+		let (result, _, calls) = esplora_conflict(ConflictObservation {
+			second_outspend: Some(("200 OK", r#"{"spent":false}"#)),
+			multiple_inputs: true,
+			..Default::default()
+		})
+		.await;
+		assert!(result.is_err());
+		assert_eq!(calls, 4, "the second scan found one deep spend and one unknown");
+	}
+
+	#[tokio::test]
+	async fn esplora_conflict_rechecks_own_exit_and_caches_its_confirmation() {
+		let (result, status, _) = esplora_conflict(ConflictObservation {
+			own_confirmed: true,
+			..Default::default()
+		})
+		.await;
+		assert!(result.unwrap().is_empty());
+		assert_eq!(status, confirmed(100));
 	}
 }
