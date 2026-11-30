@@ -29,6 +29,9 @@ The standalone workspace uses the same `bdk_chain` patch as Keychat to align
 on rusqlite 0.43. Cargo applies patches from the root workspace only, so
 embedders enabling `onchain-bdk` also need a compatible `bdk_chain` patch.
 
+The SQLCipher key parser and read-only connection settings derive from
+Keychat's MIT-licensed protocol core. See [LICENSE-Keychat](LICENSE-Keychat).
+
 ---
 
 ![bark: Ark on bitcoin](assets/bark-header-white.jpg)
