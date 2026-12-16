@@ -414,11 +414,10 @@ impl Wallet {
 		&self, funding: OutPoint, tx: &bitcoin::Transaction, user_key_index: u32,
 	) -> anyhow::Result<Option<Vtxo<Full>>> {
 		let id = board_action_id(funding);
-		let pin = self.properties().await?.server_pubkey.context("board server identity is missing")?;
-		let proof = if let Some(stored) = self.inner.db.get_board(&id).await? {
+		let (proof, legacy) = if let Some(stored) = self.inner.db.get_board(&id).await? {
 			ensure!(action::to_broadcast(&stored)?.as_ref() == Some(tx),
 				"board funding does not match the signed transaction");
-			stored.params().check()?.build_vtxo(stored.exit_sig)?
+			(stored.params().check()?.build_vtxo(stored.exit_sig)?, false)
 		} else if let Some(board) = self.load_board_checkpoint(&id).await? {
 			ensure!(board.to_broadcast()?.as_ref() == Some(tx),
 				"board checkpoint funding does not match the signed transaction");
@@ -427,19 +426,22 @@ impl Wallet {
 				Progress::Confirming { .. } => self.get_full_vtxo(board.vtxo_id).await?,
 			};
 			ensure!(proof.id() == board.vtxo_id, "board checkpoint VTXO mismatch");
-			validate_legacy_board_exit_proof(&proof, tx, pin)?;
-			proof
+			(proof, true)
 		} else {
 			let Some(movement) = self.board_movement(funding).await? else { return Ok(None) };
 			let [vtxo_id] = movement.output_vtxos.as_slice() else { return Ok(None) };
 			let Some(proof) = self.inner.db.get_full_vtxo(*vtxo_id).await? else { return Ok(None) };
-			validate_legacy_board_exit_proof(&proof, tx, pin)?;
-			proof
+			(proof, true)
 		};
+		let pin = self.properties().await?.server_pubkey.context("board server identity is missing")?;
 		let key = self.peek_keypair(user_key_index).await?;
 		ensure!(proof.chain_anchor() == funding && proof.user_pubkey() == Some(key.public_key())
 			&& proof.server_pubkey() == pin, "board exit evidence does not match the funding or wallet key");
-		proof.validate(tx)?;
+		if legacy {
+			validate_legacy_board_exit_proof(&proof, tx, pin)?;
+		} else {
+			proof.validate(tx)?;
+		}
 		Ok(Some(proof))
 	}
 
@@ -1013,6 +1015,18 @@ async fn cosign_board(
 mod tests {
 	use super::*;
 	use ark::fees::PpmFeeRate;
+
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn board_exit_proof_is_absent_before_server_identity_is_known() {
+		let (wallet, _conn) = Wallet::offline_for_test().await;
+		let vectors = &ark::test_util::VTXO_VECTORS;
+		assert!(wallet.properties().await.unwrap().server_pubkey.is_none());
+		let proof = wallet.board_exit_proof(
+			vectors.board_vtxo.chain_anchor(), &vectors.anchor_tx, 0,
+		).await.unwrap();
+		assert!(proof.is_none());
+	}
 
 	#[test]
 	fn board_minimum_uses_the_exact_rounded_fee() {
