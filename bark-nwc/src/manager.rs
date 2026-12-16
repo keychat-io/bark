@@ -108,10 +108,10 @@ impl<H: RequestHandler> NwcManager<H> {
 			connections.iter().cloned().collect::<Vec<_>>()
 		};
 
+		self.stop_services();
 		if !self.serving.load(Ordering::SeqCst) {
 			return Ok(());
 		}
-		self.stop_services();
 		for connection in existing {
 			self.start(&connection);
 		}
@@ -193,7 +193,8 @@ impl<H: RequestHandler> NwcManager<H> {
 		info!("Started NWC service for connection {}", connection.name);
 	}
 
-	/// Register a connection, persist it and start serving it.
+	/// Register a connection, persist it and serve it if the manager is
+	/// serving. Otherwise [NwcManager::start_all] serves it.
 	pub fn add(self: &Arc<Self>, connection: Connection) -> anyhow::Result<()> {
 		let _operation = self.operation.lock();
 		{
@@ -207,7 +208,9 @@ impl<H: RequestHandler> NwcManager<H> {
 				return Err(e).context("failed to persist NWC connection");
 			}
 		}
-		self.start(&connection);
+		if self.serving.load(Ordering::SeqCst) {
+			self.start(&connection);
+		}
 		Ok(())
 	}
 
@@ -271,7 +274,12 @@ mod test {
 	struct StubHandler;
 
 	impl RequestHandler for StubHandler {
-		fn handle(&self, _client: PublicKey, _request: Request) -> HandlerFuture<'_> {
+		fn handle(
+			&self,
+			_client: PublicKey,
+			_service: PublicKey,
+			_request: Request,
+		) -> HandlerFuture<'_> {
 			unimplemented!("the store is never reached in these tests")
 		}
 
@@ -319,7 +327,7 @@ mod test {
 		RelayUrl::parse("ws://127.0.0.1:1").unwrap()
 	}
 
-	fn connection(now: chrono::DateTime<chrono::Utc>) -> Connection {
+	fn connection(now: jiff::Timestamp) -> Connection {
 		Connection::generate(
 			"app".into(),
 			vec![relay()],
@@ -328,8 +336,8 @@ mod test {
 		).0
 	}
 
-	fn now() -> chrono::DateTime<chrono::Utc> {
-		chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+	fn now() -> jiff::Timestamp {
+		jiff::Timestamp::from_second(1_700_000_000).unwrap()
 	}
 
 	/// A connection we failed to write down would be served now and gone after
@@ -434,6 +442,18 @@ mod test {
 		manager.set_relays(vec![relay()]).unwrap();
 
 		assert!(manager.running.read().is_empty());
+	}
+
+	/// add serves a connection before start_all, so removing the relays then
+	/// must stop it.
+	#[tokio::test]
+	async fn removing_relays_before_serving_stops_added_services() {
+		let (manager, _connections) = manager_with(Arc::new(NoopPersister));
+		manager.add(connection(now())).unwrap();
+
+		manager.set_relays(Vec::new()).unwrap();
+
+		assert!(manager.running.read().is_empty(), "the service on the removed relays was left running");
 	}
 
 	/// With no relays there is nowhere to listen, so nothing is started.

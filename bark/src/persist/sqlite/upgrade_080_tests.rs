@@ -12,7 +12,7 @@ use bitcoin::{Amount, FeeRate, Network, OutPoint, TxOut, Txid};
 use serde::{Deserialize, Serialize};
 
 use super::SqliteClient;
-use crate::actions::board;
+use crate::actions::board_legacy as board;
 use crate::actions::offboard::Offboard;
 use crate::actions::{WalletActionCheckpoint, WalletActionId};
 use crate::lock_manager::memory::MemoryLockManager;
@@ -106,7 +106,7 @@ async fn capture(db: &SqliteClient, wallet: &Wallet, onchain: &OnchainWallet) ->
 	let mut vtxos = Vec::new();
 	for vtxo in db.get_vtxos_by_state(VtxoStateKind::ALL).await.unwrap() {
 		let keypair = wallet.get_vtxo_key(&vtxo.vtxo).await.unwrap();
-		assert_eq!(keypair.public_key(), vtxo.user_pubkey());
+		assert_eq!(Some(keypair.public_key()), vtxo.user_pubkey());
 		vtxos.push((
 			vtxo.id(),
 			vtxo.amount().to_sat(),
@@ -126,13 +126,13 @@ async fn capture(db: &SqliteClient, wallet: &Wallet, onchain: &OnchainWallet) ->
 		.unwrap();
 	let board = actions
 		.iter()
-		.find_map(WalletActionCheckpoint::as_board)
+		.find_map(WalletActionCheckpoint::as_board_legacy)
 		.unwrap();
 	assert!(matches!(board.progress, board::Progress::Confirming { .. }));
 	let funding = board.to_broadcast().unwrap().unwrap();
 	let board_vtxo = wallet.get_full_vtxo(board.vtxo_id).await.unwrap();
 	assert_eq!(board_vtxo.amount(), board.amount);
-	ark::board::BoardBuilder::new_from_vtxo(
+	ark::board::legacy::BoardBuilder::new_from_vtxo(
 		&board_vtxo,
 		&funding,
 		properties.server_pubkey.unwrap(),

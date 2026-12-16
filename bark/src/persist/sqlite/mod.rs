@@ -11,17 +11,19 @@
 mod convert;
 mod migrations;
 mod query;
+mod timestamp;
 
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{bail, Context};
-use bitcoin::{Amount, Txid};
+use bitcoin::{Amount, Network, Txid};
+use bitcoin::bip32::Fingerprint;
 use bitcoin::secp256k1::PublicKey;
-use chrono::DateTime;
 use lightning_invoice::Bolt11Invoice;
 use log::debug;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use ark::{Vtxo, VtxoId};
 use ark::lightning::{PaymentHash, Preimage};
@@ -33,7 +35,7 @@ use crate::exit::{ExitStateKind, ExitTxOrigin};
 use crate::movement::{Movement, MovementId, MovementStatus, MovementSubsystem, PaymentMethod};
 use crate::movement::update::MovementUpdate;
 use crate::persist::{BarkPersister, RoundStateId, StoredRoundState, Unlocked};
-use crate::persist::models::{PaidInvoice, SettledLightningReceive, StoredExit};
+use crate::persist::models::{PaidInvoice, SettledLightningReceive, StoredBoard, StoredExit};
 use crate::round::RoundState;
 use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
 
@@ -83,12 +85,21 @@ impl SqliteClient {
 		db_key: &str,
 		public_key: &PublicKey,
 	) -> anyhow::Result<bool> {
-		let conn = Connection::open_with_flags(db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-		// Schema inspection must not checkpoint or apply persistent settings.
+		let conn = Self::open_read_only(db_file.as_ref(), Some(db_key))?;
+		Ok(query::get_public_key_idx(&conn, public_key)?.is_some())
+	}
+
+	fn open_read_only(path: &Path, db_key: Option<&str>) -> anyhow::Result<Connection> {
+		let conn = Connection::open_with_flags(
+			path,
+			OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+		).with_context(|| format!("failed to open {} read-only", path.display()))?;
+		let Some(db_key) = db_key else { return Ok(conn) };
+		// Read-only inspection must not checkpoint or apply persistent settings.
 		conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-			.map_err(|e| anyhow::anyhow!("storage error: configure checkpoint on close: {e}"))?;
+			.context("storage error: configure checkpoint on close")?;
 		conn.execute_batch("PRAGMA cipher_memory_security = ON;")
-			.map_err(|e| anyhow::anyhow!("storage error: Failed to set cipher memory security: {e}"))?;
+			.context("storage error: Failed to set cipher memory security")?;
 		let key = SqliteEncryptionKey::parse(db_key)?;
 		key.apply(&conn).map_err(|e| match key {
 			SqliteEncryptionKey::Raw(_) => anyhow::anyhow!("storage error: Failed to set raw encryption key: {e}"),
@@ -99,8 +110,8 @@ impl SqliteClient {
 			"PRAGMA cipher_compatibility = 4; \
 			 PRAGMA secure_delete = ON; \
 			 PRAGMA cipher_page_size = 4096;",
-		).map_err(|e| anyhow::anyhow!("storage error: Failed to set cipher pragmas: {e}"))?;
-		Ok(query::get_public_key_idx(&conn, public_key)?.is_some())
+		).context("storage error: Failed to set cipher pragmas")?;
+		Ok(conn)
 	}
 
 	fn open_inner(
@@ -129,6 +140,58 @@ impl SqliteClient {
 		migrations.do_all_migrations(&mut conn)?;
 
 		Ok(Self { connection_string: path, key })
+	}
+
+	/// The network and seed fingerprint of the wallet in the database at
+	/// `db_file`, or `None` when it holds no initialized wallet.
+	///
+	/// Reads without side effects: the file is opened read-only and no
+	/// migration runs. A database without wallet properties, as a crash
+	/// during wallet creation leaves it, is `None`. A file that cannot be
+	/// opened or read as a bark database is an error, so a corrupt wallet is
+	/// never mistaken for an absent one.
+	pub fn read_wallet_identity(
+		db_file: impl AsRef<Path>,
+	) -> anyhow::Result<Option<(Network, Fingerprint)>> {
+		Self::read_wallet_identity_inner(db_file.as_ref(), None)
+	}
+
+	/// Read an encrypted wallet's network and fingerprint without opening it for writes.
+	pub fn read_wallet_identity_with_key(
+		db_file: impl AsRef<Path>, key: &str,
+	) -> anyhow::Result<Option<(Network, Fingerprint)>> {
+		Self::read_wallet_identity_inner(db_file.as_ref(), Some(key))
+	}
+
+	fn read_wallet_identity_inner(
+		path: &Path, key: Option<&str>,
+	) -> anyhow::Result<Option<(Network, Fingerprint)>> {
+		let conn = Self::open_read_only(path, key)?;
+
+		// Wallet creation writes the schema before the properties row.
+		let has_table: i64 = conn.query_row(
+			"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'bark_properties'",
+			[],
+			|row| row.get(0),
+		).context("failed to inspect database schema")?;
+		if has_table == 0 {
+			return Ok(None);
+		}
+
+		let row = conn.query_row(
+			"SELECT network, fingerprint FROM bark_properties LIMIT 1",
+			[],
+			|row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+		).optional().context("failed to read wallet properties")?;
+		let Some((network, fingerprint)) = row else {
+			return Ok(None);
+		};
+
+		let network = Network::from_str(&network)
+			.with_context(|| format!("wallet properties hold an unknown network {:?}", network))?;
+		let fingerprint = Fingerprint::from_str(&fingerprint)
+			.with_context(|| format!("wallet properties hold an invalid fingerprint {:?}", fingerprint))?;
+		Ok(Some((network, fingerprint)))
 	}
 
 	fn connect(&self) -> anyhow::Result<Connection> {
@@ -292,7 +355,7 @@ impl BarkPersister for SqliteClient {
 	async fn create_new_movement(&self,
 		status: MovementStatus,
 		subsystem: &MovementSubsystem,
-		time: DateTime<chrono::Local>,
+		time: jiff::Timestamp,
 		action_id: Option<&str>,
 	) -> anyhow::Result<MovementId> {
 		let mut conn = self.connect()?;
@@ -305,7 +368,7 @@ impl BarkPersister for SqliteClient {
 	async fn get_or_create_movement_for_action(
 		&self,
 		subsystem: &MovementSubsystem,
-		time: DateTime<chrono::Local>,
+		time: jiff::Timestamp,
 		action_id: &str,
 		update: MovementUpdate,
 	) -> anyhow::Result<(MovementId, bool)> {
@@ -421,7 +484,7 @@ impl BarkPersister for SqliteClient {
 		m.metadata.insert("keychat_scheduled_refresh_original_input_ids".into(), serde_json::json!(original_ids));
 		m.metadata.insert("keychat_refresh_exit_participation".into(), serde_json::to_value(&exit_part)?);
 		m.input_vtxos = ids;
-		m.time.updated_at = chrono::Local::now();
+		m.time.updated_at = jiff::Timestamp::now();
 		if m.input_vtxos.is_empty() {
 			m.status = MovementStatus::Canceled;
 			m.time.completed_at = Some(m.time.updated_at);
@@ -631,6 +694,16 @@ impl BarkPersister for SqliteClient {
 		query::remove_wallet_action_checkpoint(&conn, id)
 	}
 
+	async fn store_board(&self, board: &StoredBoard) -> anyhow::Result<()> {
+		let conn = self.connect()?;
+		query::store_board(&conn, board)
+	}
+
+	async fn get_board(&self, action_id: &WalletActionId) -> anyhow::Result<Option<StoredBoard>> {
+		let conn = self.connect()?;
+		query::get_board(&conn, action_id)
+	}
+
 	async fn record_paid_invoice(
 		&self,
 		payment_hash: PaymentHash,
@@ -710,7 +783,7 @@ impl BarkPersister for SqliteClient {
 		let mut action = format!("exit:{}", exit.vtxo_id);
 		let (mid, created) = loop {
 			let result = query::get_or_create_movement_for_action(
-				&tx, &subsystem, chrono::Local::now(), &action, update.clone())?;
+				&tx, &subsystem, jiff::Timestamp::now(), &action, update.clone())?;
 			if query::get_movement_by_id(&tx, result.0)?.status == MovementStatus::Pending {
 				break result;
 			}
@@ -863,6 +936,57 @@ mod test {
 	use crate::{persist::sqlite::helpers::in_memory_db, vtxo::VtxoState};
 
 	use super::*;
+
+	fn tmp_db(name: &str) -> PathBuf {
+		let path = std::env::temp_dir().join(format!(
+			"bark-read-wallet-identity-{}-{}.sqlite", name, std::process::id(),
+		));
+		let _ = std::fs::remove_file(&path);
+		path
+	}
+
+	#[tokio::test]
+	async fn read_wallet_identity_reads_an_initialized_wallet() {
+		let path = tmp_db("init");
+		let key = "raw:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		let db = SqliteClient::open_with_key(&path, key).unwrap();
+		assert_eq!(SqliteClient::read_wallet_identity_with_key(&path, key).unwrap(), None, "a wallet before init");
+
+		let fingerprint = Fingerprint::from_str("deadbeef").unwrap();
+		db.init_wallet(&WalletProperties {
+			network: Network::Signet,
+			fingerprint,
+			server_pubkey: None,
+			server_mailbox_pubkey: None,
+		}).await.unwrap();
+		let identity = SqliteClient::read_wallet_identity_with_key(&path, key).unwrap();
+		assert_eq!(identity, Some((Network::Signet, fingerprint)));
+		assert!(SqliteClient::read_wallet_identity(&path).is_err());
+		assert!(SqliteClient::read_wallet_identity_with_key(&path, "pw:wrong").is_err());
+		std::fs::remove_file(&path).unwrap();
+	}
+
+	/// Neither a database of something else nor a corrupt file is migrated,
+	/// and only the corrupt file is an error.
+	#[test]
+	fn read_wallet_identity_changes_nothing() {
+		let path = tmp_db("unrelated");
+		rusqlite::Connection::open(&path).unwrap()
+			.execute_batch("CREATE TABLE unrelated (x INTEGER);").unwrap();
+		let before = std::fs::read(&path).unwrap();
+		assert_eq!(SqliteClient::read_wallet_identity(&path).unwrap(), None);
+		assert_eq!(std::fs::read(&path).unwrap(), before, "reading changed the database");
+		std::fs::remove_file(&path).unwrap();
+
+		let path = tmp_db("corrupt");
+		std::fs::write(&path, b"this is not a sqlite file").unwrap();
+		assert!(SqliteClient::read_wallet_identity(&path).is_err());
+		std::fs::remove_file(&path).unwrap();
+
+		let path = tmp_db("missing");
+		assert!(SqliteClient::read_wallet_identity(&path).is_err());
+		assert!(!path.exists(), "reading created the database");
+	}
 
 	#[tokio::test]
 	async fn test_add_and_retrieve_vtxos() {
@@ -1035,12 +1159,21 @@ mod test {
 		conn.close().unwrap();
 	}
 
-	#[tokio::test]
-	async fn differential_bark_persister_suite() {
-		let (cs, _conn) = helpers::in_memory_db();
+	async fn setup_persister_test(_: &str) -> (Connection, SqliteClient) {
+		let (cs, conn) = helpers::in_memory_db();
 		let sqlite = SqliteClient::open(cs).unwrap();
-		let memory = crate::persist::adaptor::StorageAdaptorWrapper::new(crate::persist::adaptor::memory::MemoryStorageAdaptor::new());
-		crate::persist::test_suite::run_all(&sqlite, &memory).await;
+		(conn, sqlite)
+	}
+
+	crate::persist::test_suite::bark_persister_tests!(setup_persister_test);
+
+	#[tokio::test]
+	async fn bitcoin_send_checkpoints_match_persistence_backends() {
+		let (_guard, sqlite) = setup_persister_test("bitcoin_send").await;
+		let memory = crate::persist::adaptor::StorageAdaptorWrapper::new(
+			crate::persist::adaptor::memory::MemoryStorageAdaptor::new(),
+		);
+		crate::persist::test_suite::bitcoin_send::run(&sqlite, &memory).await;
 	}
 }
 

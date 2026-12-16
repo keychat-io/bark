@@ -1357,7 +1357,7 @@ async fn refuse_htlc_send_vtxo_posted_to_arkoor_mailbox() {
 	// The victim only ever hands out an Ark address.
 	let victim = ctx.bark("victim", &srv).create().await;
 	let victim_addr = ark::Address::from_str(&victim.address().await).unwrap();
-	let victim_pubkey = victim_addr.policy().user_pubkey();
+	let victim_pubkey = victim_addr.policy().user_pubkey().unwrap();
 	let blinded_id = victim_addr.delivery().iter().find_map(|d| match d {
 		ark::address::VtxoDelivery::ServerMailbox { blinded_id } => Some(blinded_id.clone()),
 		_ => None,
@@ -1377,7 +1377,7 @@ async fn refuse_htlc_send_vtxo_posted_to_arkoor_mailbox() {
 	assert!(!htlc_vtxos.is_empty());
 	assert!(htlc_vtxos.iter().all(|v| v.policy().policy_type() == VtxoPolicyKind::ServerHtlcSend),
 		"forged vtxos should carry the ServerHtlcSend policy");
-	assert!(htlc_vtxos.iter().all(|v| v.user_pubkey() == victim_pubkey),
+	assert!(htlc_vtxos.iter().all(|v| v.user_pubkey() == Some(victim_pubkey)),
 		"forged vtxos should be keyed to the victim");
 
 	// The attacker posts the forged "payment" to the victim's mailbox.
@@ -1869,9 +1869,10 @@ struct KeylessReceive {
 	payment_hash: PaymentHash,
 }
 
-/// Start a [KeylessReceive] with the CLTV delta a wallet asks for.
+/// Start a [KeylessReceive] with the CLTV delta wallets used before the
+/// post-grant reserve was added.
 async fn start_keyless_receive(srv: &Captaind, amount: Amount) -> KeylessReceive {
-	// plus bark's vtxo exit margin, htlc recv claim delta and prepare claim delta
+	// Plus Bark's exit margin, HTLC-recv claim delta, and prepare-claim reserve.
 	let min_cltv_delta = {
 		let cfg = srv.config();
 		cfg.vtxo_exit_delta + cfg.htlc_expiry_delta + BlockDelta::new(12 + 18 + 2)
@@ -2778,7 +2779,7 @@ async fn should_refuse_ln_pay_input_vtxo_that_is_being_exited() {
 		async fn request_lightning_pay_htlc_cosign(
 			&self, upstream: &mut ArkClient, mut req: protos::LightningPayHtlcCosignRequest,
 		) -> Result<protos::ArkoorPackageCosignResponse, tonic::Status> {
-			let (_, keypair) = self.0.pubkey_keypair(&self.1.user_pubkey).await.unwrap().unwrap();
+			let (_, keypair) = self.0.pubkey_keypair(&self.1.user_pubkey.unwrap()).await.unwrap().unwrap();
 
 			let outputs = req.parts[0].outputs.iter()
 				.chain(&req.parts[0].isolated_outputs)
@@ -4010,7 +4011,7 @@ async fn late_xpay_result_does_not_finalize_a_retry() {
 			lightning_node_id: first.lightning_node_id,
 			payment_amount_msat: sat(10_000).to_msat(),
 			max_routing_fee_msat: Some(sat(1_000).to_msat()),
-			attempt_expiry: chrono::Local::now() + chrono::TimeDelta::hours(1),
+			attempt_expiry: jiff::Timestamp::now() + Duration::from_secs(3600),
 			partial_msat: None,
 			htlc_expiry: None,
 			label: Some("retry".to_string()),

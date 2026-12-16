@@ -355,10 +355,11 @@ impl RequestHandler for WalletHandler {
 	fn handle(
 		&self,
 		client: PublicKey,
+		service: PublicKey,
 		request: Request,
 	) -> HandlerFuture<'_> {
 		Box::pin(async move {
-			self.connections.read().authorise(&client.to_hex(), &request.method)?;
+			self.connections.read().authorise(&client.to_hex(), &service, &request.method)?;
 
 			match request.params {
 				RequestParams::GetBalance => self.get_balance().await,
@@ -382,8 +383,8 @@ impl RequestHandler for WalletHandler {
 }
 
 
-fn to_timestamp(dt: chrono::DateTime<chrono::Local>) -> nostr::types::Timestamp {
-	nostr::types::Timestamp::from_secs(dt.timestamp().max(0) as u64)
+fn to_timestamp(dt: jiff::Timestamp) -> nostr::types::Timestamp {
+	nostr::types::Timestamp::from_secs(u64::try_from(dt.as_second()).unwrap_or(0))
 }
 
 /// Parse a bolt11 invoice the client supplied, if it supplied one.

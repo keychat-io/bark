@@ -150,7 +150,9 @@ impl rpc::server::ArkService for Server {
 
 		let id = VtxoId::from_bytes(req.vtxo_id)?;
 
-		let vtxo_state = self.db.read(async |t| t.get_server_vtxo_by_id(id).await).await
+		// Not server-internal records: they are keyed by public outpoints, e.g. a
+		// board's funding output, and describe contracts the chain doesn't reveal.
+		let vtxo_state = self.db.read(async |t| t.get_user_vtxo_by_id(id).await).await
 			.to_status()?;
 
 		let response = protos::GetVtxoResponse {
@@ -209,7 +211,8 @@ impl rpc::server::ArkService for Server {
 
 		// Unknown ids are reported, not an error, so one bad id does not
 		// cost the client the whole batch.
-		let found = self.db.read(async |t| t.get_existing_server_vtxos_by_id(&ids).await).await
+		// Server-internal records are reported missing, as in GetVtxo.
+		let found = self.db.read(async |t| t.get_existing_user_vtxos_by_id(&ids).await).await
 			.to_status()?;
 
 		let mut missing = Vec::new();
@@ -296,6 +299,7 @@ impl rpc::server::ArkService for Server {
 		}
 
 		let xpub = bip32::Xpub::from_bytes(&req.xpub)?;
+		self.refuse_server_pubkey(xpub.public_key)?;
 		if xpub.network != NetworkKind::from(self.config.network) {
 			macros::badarg!("xpub is for a different network");
 		}
@@ -376,7 +380,7 @@ impl rpc::server::ArkService for Server {
 		let pub_nonce = musig::PublicNonce::from_bytes(&req.pub_nonce)?;
 		let funding_tx = bitcoin::Transaction::from_bytes(&req.funding_tx)?;
 
-		let resp = self.cosign_board(
+		let resp = self.cosign_board_legacy(
 			amount, user_pubkey, expiry_height, utxo, &funding_tx, pub_nonce,
 		).await.to_status()?;
 
@@ -395,7 +399,7 @@ impl rpc::server::ArkService for Server {
 
 		let vtxo = <Vtxo<Full>>::deserialize(&req.board_vtxo[..])
 			.map_err(|e| tonic::Status::invalid_argument(format!("invalid vtxo: {}", e)))?;
-		self.register_board(vtxo).await.to_status()?;
+		self.register_board_legacy(vtxo).await.to_status()?;
 
 		Ok(tonic::Response::new(protos::Empty {}))
 	}
@@ -507,6 +511,10 @@ impl rpc::server::ArkService for Server {
 				in order to be able to send Lightning payments.");
 		}
 
+		if req.htlc_vtxo_ids.len() > rpc::MAX_NB_VTXO_IDS {
+			macros::badarg!("too many vtxo ids, max is {}", rpc::MAX_NB_VTXO_IDS);
+		}
+
 		let htlc_vtxo_ids = req.htlc_vtxo_ids.iter()
 			.map(VtxoId::from_bytes)
 			.collect::<Result<Vec<_>, _>>()?;
@@ -518,6 +526,9 @@ impl rpc::server::ArkService for Server {
 			.map(ark::mailbox::MailboxIdentifier::deserialize)
 			.transpose()
 			.map_err(|_| tonic::Status::invalid_argument("invalid mailbox_id"))?;
+		if let Some(mailbox_id) = mailbox_id {
+			self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
+		}
 
 		let retry_for = req.retry_for_secs.map(|s| Duration::from_secs(s as u64));
 
@@ -606,6 +617,12 @@ impl rpc::server::ArkService for Server {
 		let claim_pubkey = req.claim_pubkey.as_deref()
 			.map(PublicKey::from_bytes)
 			.transpose()?;
+		if let Some(mailbox_id) = mailbox_id {
+			self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
+		}
+		if let Some(claim_pubkey) = claim_pubkey {
+			self.refuse_server_pubkey(claim_pubkey)?;
+		}
 
 		let resp = self.start_lightning_receive(
 			payment_hash,
@@ -890,6 +907,9 @@ impl rpc::server::ArkService for Server {
 		let unblinded_mailbox_id = req.unblinded_mailbox_id
 			.map(|b| MailboxIdentifier::deserialize(&b[..]))
 			.transpose().badarg("invalid unblinded mailbox id")?;
+		if let Some(mailbox_id) = unblinded_mailbox_id {
+			self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
+		}
 		// its status could never be queried, so the wallet couldn't progress it
 		if self.config.round_status_attestation_required && unblinded_mailbox_id.is_none() {
 			macros::badarg!("delegated round participations need an unblinded mailbox id");
@@ -933,6 +953,7 @@ impl rpc::server::ArkService for Server {
 			))
 			.not_found([unlock_hash], "round participation not found")?;
 		let input_vtxo_ids = part.inputs.iter().map(|i| i.vtxo_id.to_bytes().to_vec()).collect();
+		let scheduled_height = part.scheduled_height.map(|h| h.to_u32());
 
 		let res = if let Some(round_id) = part.round_id {
 			//TODO(stevenroose) consider storing the new vtxos in the participation table
@@ -960,12 +981,14 @@ impl rpc::server::ArkService for Server {
 					status: protos::RoundParticipationStatus::RoundPartReleased.into(),
 					unlock_preimage: Some(part.unlock_preimage.leak_ref().to_vec()),
 					input_vtxo_ids, round_funding_tx, output_vtxos,
+					scheduled_height,
 				}
 			} else {
 				protos::RoundParticipationStatusResponse {
 					status: protos::RoundParticipationStatus::RoundPartIssued.into(),
 					unlock_preimage: None,
 					input_vtxo_ids, round_funding_tx, output_vtxos,
+					scheduled_height,
 				}
 			}
 		} else {
@@ -975,6 +998,7 @@ impl rpc::server::ArkService for Server {
 				round_funding_tx: None,
 				unlock_preimage: None,
 				output_vtxos: vec![],
+				scheduled_height,
 			}
 		};
 
@@ -1136,6 +1160,7 @@ pub async fn run_rpc_server(srv: Arc<Server>) -> anyhow::Result<()> {
 	let routes = tonic::service::Routes::default()
 		.add_service(rpc::server::ArkServiceServer::from_arc(srv.clone()))
 		.add_service(rpc::server::MailboxServiceServer::from_arc(srv.clone()))
+		.add_service(rpc::server::BoardServiceServer::from_arc(srv.clone()))
 		.add_service(health_server);
 
 	tonic::transport::Server::builder()

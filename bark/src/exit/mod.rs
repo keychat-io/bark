@@ -42,8 +42,9 @@
 //!    - Use [Exit::get_exit_vtxos] or [Exit::list_claimable] to browse tracked exits and locate
 //!      those that are fully confirmed onchain.
 //! 4) Claim the exited funds (optional)
-//!    - Once your transaction is confirmed onchain the funds are fully yours. However, recovery
-//!      from seed is not supported. By claiming your VTXO you move them to your onchain wallet.
+//!    - Once your transaction is confirmed onchain the funds are fully yours. However, a wallet
+//!      restored from the seed phrase finds an unclaimed exit again only if the server still
+//!      reports the VTXO as spendable. By claiming your VTXO you move them to your onchain wallet.
 //!    - Once claimable, construct a PSBT to drain them with [Exit::drain_exits].
 //!    - Alternatively, you can use [Exit::sign_exit_claim_inputs] to sign the inputs of a given
 //!      PSBT if any are the outputs of a claimable unilateral exit.
@@ -142,7 +143,7 @@ use std::cmp;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use bitcoin::{
 	Address, Amount, FeeRate, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness, sighash
 };
@@ -218,7 +219,49 @@ pub(crate) struct ExitInner {
 	exit_vtxos: Vec<ExitVtxo>,
 }
 
+/// The unspent VTXOs of the wallet, sorted by whether they can be exited.
+struct EntireWalletExitVtxos {
+	/// The VTXOs eligible for exit.
+	eligible: Vec<Vtxo<Bare>>,
+	/// The non-standard VTXOs, which are skipped.
+	non_standard: Vec<VtxoId>,
+	/// The VTXOs whose full form could not be retrieved from the database.
+	unretrievable: Vec<VtxoId>,
+}
+
 impl ExitInner {
+	/// Sorts the unspent VTXOs of the wallet by whether they can be exited.
+	async fn entire_wallet_exit_vtxos(&self) -> anyhow::Result<EntireWalletExitVtxos> {
+		let all_vtxos = self.persister.get_vtxos_by_state(&VtxoStateKind::UNSPENT_STATES).await?;
+
+		let mut ret = EntireWalletExitVtxos {
+			eligible: Vec::with_capacity(all_vtxos.len()),
+			non_standard: Vec::new(),
+			unretrievable: Vec::new(),
+		};
+		for v in all_vtxos.into_iter().filter(|v| v.state != crate::vtxo::VtxoState::EPOCH_RECOVERY_PENDING) {
+			match self.persister.get_full_vtxo(v.id()).await {
+				Ok(Some(full)) => match full.check_standard() {
+					Ok(()) => ret.eligible.push(v.vtxo),
+					Err(e) => {
+						warn!("Skipping non-standard VTXO {}: {:#}", v.id(), e);
+						ret.non_standard.push(v.id());
+					},
+				},
+				Ok(None) => {
+					error!("Failed to retrieve full VTXO: {}", v.id());
+					ret.unretrievable.push(v.id());
+				},
+				Err(e) => {
+					error!("Failed to retrieve full VTXO {}: {:#}", v.id(), e);
+					ret.unretrievable.push(v.id());
+				},
+			}
+		}
+
+		Ok(ret)
+	}
+
 	/// Starts exits for the given vtxos.
 	/// Used by both [Exit::start_exit_for_vtxos] and [Exit::start_exit_for_entire_wallet].
 	async fn start_exit_for_vtxos(
@@ -321,8 +364,7 @@ impl ExitInner {
 
 	/// Initializes pending exits and refreshes the chain view of their transaction packages.
 	async fn refresh_tx_state(&mut self) -> anyhow::Result<()> {
-		let mut exit_vtxos = std::mem::take(&mut self.exit_vtxos);
-		for exit in &mut exit_vtxos {
+		for exit in &mut self.exit_vtxos {
 			if !exit.is_initialized() {
 				match exit.initialize(&mut self.tx_manager, &*self.persister).await {
 					Ok(()) => continue,
@@ -332,7 +374,6 @@ impl ExitInner {
 				}
 			}
 		}
-		self.exit_vtxos = exit_vtxos;
 		self.tx_manager.sync().await?;
 		Ok(())
 	}
@@ -639,7 +680,7 @@ impl Exit {
 	}
 
 	/// Returns statuses for exits in a terminal state: claimed, aborted because the VTXO was
-	/// already spent, or canceled.
+	/// already spent or swept, or canceled.
 	pub async fn list_finished(
 		&self,
 		include_history: bool,
@@ -707,44 +748,41 @@ impl Exit {
 		highest_claimable_height
 	}
 
+	/// Returns the VTXOs [Exit::start_exit_for_entire_wallet] would exit.
+	///
+	/// VTXOs whose full form cannot be retrieved from the database are
+	/// left out, while [Exit::start_exit_for_entire_wallet] fails on them.
+	pub async fn entire_wallet_exit_vtxos(&self) -> anyhow::Result<Vec<Vtxo<Bare>>> {
+		Ok(self.inner.read().await.entire_wallet_exit_vtxos().await?.eligible)
+	}
+
 	/// Starts the unilateral exit process for the entire wallet (all eligible VTXOs).
 	///
 	/// It does not block until completion, you must use [Exit::progress_exits] to advance each exit.
 	///
 	/// It's recommended to sync the wallet, by using something like [Wallet::maintenance] being
 	/// doing this.
+	///
+	/// Fails without starting any exit if a VTXO's full form cannot be
+	/// retrieved from the database, so no VTXO is left out unnoticed.
 	pub async fn start_exit_for_entire_wallet(&self) -> anyhow::Result<()> {
 		let mut guard = self.inner.write().await;
-		let mut all_vtxos = guard.persister.get_vtxos_by_state(&VtxoStateKind::UNSPENT_STATES).await?;
-		all_vtxos.retain(|vtxo| vtxo.state != crate::vtxo::VtxoState::EPOCH_RECOVERY_PENDING);
+		let vtxos = guard.entire_wallet_exit_vtxos().await?;
 
-		// Partition: separate eligible VTXOs from dust
-		let total_vtxos = all_vtxos.len();
-		let mut eligible = Vec::with_capacity(total_vtxos);
-		for v in all_vtxos {
-			// Skip non-standard VTXOs
-			match guard.persister.get_full_vtxo(v.id()).await {
-				Ok(Some(full)) => match full.check_standard() {
-					Ok(()) => eligible.push(v.vtxo),
-					Err(e) => warn!("Skipping non-standard VTXO {}: {:#}", v.id(), e),
-				},
-				Ok(None) => error!("Failed to retrieve full VTXO: {}", v.id()),
-				Err(e) => error!("Failed to retrieve full VTXO {}: {:#}", v.id(), e),
-			}
+		if !vtxos.unretrievable.is_empty() {
+			bail!("failed to retrieve VTXOs {:?} from the database", vtxos.unretrievable);
 		}
 
-		// If everything is dust.
-		let ineligible = total_vtxos - eligible.len();
-		if eligible.is_empty() && ineligible > 0 {
+		if vtxos.eligible.is_empty() && !vtxos.non_standard.is_empty() {
 			warn!(
-				"Exit not started: all {} VTXOs are non-standard. To exit and consolidate you \
-				should try refreshing your VTXOs first",
-				ineligible,
+				"Exit not started: all {} VTXOs are non-standard: {:?}. To exit and consolidate \
+				you should try refreshing your VTXOs first",
+				vtxos.non_standard.len(), vtxos.non_standard,
 			);
 			return Ok(());
 		}
 
-		guard.start_exit_for_vtxos(&eligible, false, None).await
+		guard.start_exit_for_vtxos(&vtxos.eligible, false, None).await
 	}
 
 	/// Starts the unilateral exit process for the given VTXOs.
@@ -884,10 +922,10 @@ impl Exit {
 	) -> anyhow::Result<Option<Vec<ExitProgressStatus>>> {
 		let mut guard = self.inner.write().await;
 		guard.refresh_tx_state().await?;
-		let mut exit_vtxos = std::mem::take(&mut guard.exit_vtxos);
-		let mut exit_statuses = Vec::with_capacity(exit_vtxos.len());
+		let inner = &mut *guard;
+		let mut exit_statuses = Vec::with_capacity(inner.exit_vtxos.len());
 
-		for ev in exit_vtxos.iter_mut() {
+		for ev in inner.exit_vtxos.iter_mut() {
 			if !ev.is_initialized() {
 				warn!("Skipping progress of uninitialized unilateral exit {}", ev.id());
 				continue;
@@ -897,7 +935,7 @@ impl Exit {
 			let pre_state = ev.state().clone();
 			let error = match ev.progress(
 				wallet,
-				&mut guard.tx_manager,
+				&mut inner.tx_manager,
 				true,
 			).await {
 				Ok(_) => None,
@@ -916,7 +954,7 @@ impl Exit {
 
 			let state_changed = ev.state() != &pre_state;
 			Self::reconcile_vtxo_and_movement(
-				wallet, &guard.movement_manager, ev, state_changed,
+				wallet, &inner.movement_manager, ev, state_changed,
 			).await;
 
 			if !matches!(ev.state(), ExitState::Claimed(..)) {
@@ -928,13 +966,12 @@ impl Exit {
 			}
 		}
 
-		guard.exit_vtxos = exit_vtxos;
 		Ok(Some(exit_statuses))
 	}
 
 	/// Maps the current exit state onto the VTXO and movement bookkeeping:
-	/// - mark the VTXO `Exited` once every exit transaction has been broadcast (i.e. past
-	///   `Start`, with `Processing` having all txs broadcast or beyond),
+	/// - mark the VTXO `Exited` once every exit transaction has confirmed (i.e. from
+	///   `AwaitingDelta` onward),
 	/// - finish the movement as `Successful` when we reach `Claimed`,
 	/// - finish the movement as `Canceled` when we detect the VTXO was already spent.
 	///
@@ -979,8 +1016,8 @@ impl Exit {
 	) -> anyhow::Result<()> {
 		let mut guard = self.inner.write().await;
 		guard.refresh_tx_state().await?;
-		let mut exit_vtxos = std::mem::take(&mut guard.exit_vtxos);
-		for exit in &mut exit_vtxos {
+		let inner = &mut *guard;
+		for exit in &mut inner.exit_vtxos {
 			if !exit.is_initialized() {
 				warn!("Skipping progress of uninitialized unilateral exit {}", exit.id());
 				continue;
@@ -988,16 +1025,15 @@ impl Exit {
 
 			let pre_state = exit.state().clone();
 			if let Err(e) = exit.progress(
-				wallet, &mut guard.tx_manager, true,
+				wallet, &mut inner.tx_manager, true,
 			).await {
 				error!("Error syncing exit for VTXO {}: {}", exit.id(), e);
 			}
 			let state_changed = exit.state() != &pre_state;
 			Self::reconcile_vtxo_and_movement(
-				wallet, &guard.movement_manager, exit, state_changed,
+				wallet, &inner.movement_manager, exit, state_changed,
 			).await;
 		}
-		guard.exit_vtxos = exit_vtxos;
 		Ok(())
 	}
 

@@ -30,7 +30,9 @@ use crate::system::RuntimeManager;
 use crate::utils::InstrumentedLock;
 use crate::wallet::{PersistedWallet, WalletKind, MNEMONIC_FILE};
 use crate::ln::settler::HtlcSettler;
-use crate::watchman::{FrontierChainListener, Watchman, WatchmanHandle, WatchmanSigner};
+use crate::watchman::{
+	BoardChainListener, FrontierChainListener, Watchman, WatchmanHandle, WatchmanSigner,
+};
 
 
 /// The HD keypath to use for the server key.
@@ -179,10 +181,19 @@ impl Daemon {
 		));
 
 		let frontier = FrontierChainListener::new(db.clone(), htlc_settler.clone());
+		let boards = BoardChainListener::new(
+			db.clone(),
+			bitcoind.clone(),
+			server_key.public_key(),
+			cfg.captaind_internal_url.clone(),
+			frontier.clone(),
+		)?;
+		boards.clone().start_ticking(rtmgr.clone(), cfg.board_tick_interval);
 
 		let listeners: Vec<Box<dyn ChainEventListener>> = vec![
 			Box::new(watchman_wallet.clone()),
 			Box::new(frontier.clone()),
+			Box::new(boards),
 		];
 
 		let sync_manager = SyncManager::start(
@@ -257,7 +268,13 @@ impl Daemon {
 
 	/// Starts the server and waits until it terminates.
 	///
-	/// This is equivalent to calling [crate::Server::start] and [crate::Server::wait] in one go.
+	/// Starts the daemon, then the admin gRPC server if `admin_address` is set,
+	/// and waits until the daemon shuts down.
+	///
+	/// Returns an error if a critical worker stopped the daemon, including an
+	/// admin server that can't bind its address. `watchmand start` then exits
+	/// with status 1, so a supervisor that restarts on failure, like systemd's
+	/// `Restart=on-failure`, restarts it.
 	pub async fn run(cfg: Config) -> anyhow::Result<()> {
 		let admin_address = cfg.admin_address;
 		let srv = Arc::new(Self::start(cfg).await?);
@@ -276,6 +293,9 @@ impl Daemon {
 		}
 
 		srv.wait().await;
+		if let Some(worker) = srv.rtmgr.failed_worker() {
+			bail!("critical worker {} stopped unexpectedly", worker);
+		}
 		Ok(())
 	}
 

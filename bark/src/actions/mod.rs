@@ -7,8 +7,10 @@
 //! This module defines the generic vocabulary; per-kind machinery (state
 //! machines, transition functions) lives in submodules.
 
+pub mod arkoor_receive;
 pub mod arkoor_send;
 pub mod board;
+pub mod board_legacy;
 pub mod lightning;
 pub mod offboard;
 pub mod recovery;
@@ -24,8 +26,10 @@ use ark::VtxoId;
 
 use crate::movement::error::MovementError;
 use crate::{Wallet, WalletVtxo};
+use crate::actions::arkoor_receive::ArkoorReceive;
 use crate::actions::arkoor_send::ArkoorSend;
 use crate::actions::board::Board;
+use crate::actions::board_legacy::BoardLegacy;
 use crate::actions::lightning::pay::LightningSend;
 use crate::actions::lightning::receive::LightningReceive;
 use crate::actions::offboard::Offboard;
@@ -45,6 +49,10 @@ pub enum WalletActionCheckpoint {
 	LightningSend(LightningSend),
 	LightningReceive(LightningReceive),
 	ArkoorSend(ArkoorSend),
+	ArkoorReceive(ArkoorReceive),
+	#[serde(rename = "Board")]
+	BoardLegacy(BoardLegacy),
+	#[serde(rename = "BoardV2")]
 	Board(Board),
 	Offboard(Offboard),
 	Recovery(Recovery),
@@ -56,6 +64,8 @@ impl WalletActionCheckpoint {
 			WalletActionCheckpoint::LightningSend(s) => s.id(),
 			WalletActionCheckpoint::LightningReceive(r) => r.id(),
 			WalletActionCheckpoint::ArkoorSend(s) => s.id(),
+			WalletActionCheckpoint::ArkoorReceive(r) => r.id(),
+			WalletActionCheckpoint::BoardLegacy(s) => s.id(),
 			WalletActionCheckpoint::Board(s) => s.id(),
 			WalletActionCheckpoint::Offboard(o) => o.id(),
 			WalletActionCheckpoint::Recovery(r) => r.id(),
@@ -104,6 +114,20 @@ impl WalletActionCheckpoint {
 		}
 	}
 
+	pub fn as_arkoor_receive(&self) -> Option<&ArkoorReceive> {
+		match self {
+			WalletActionCheckpoint::ArkoorReceive(r) => Some(r),
+			_ => None,
+		}
+	}
+
+	pub fn into_arkoor_receive(self) -> Option<ArkoorReceive> {
+		match self {
+			WalletActionCheckpoint::ArkoorReceive(r) => Some(r),
+			_ => None,
+		}
+	}
+
 	pub fn as_board(&self) -> Option<&Board> {
 		match self {
 			WalletActionCheckpoint::Board(s) => Some(s),
@@ -114,6 +138,20 @@ impl WalletActionCheckpoint {
 	pub fn into_board(self) -> Option<Board> {
 		match self {
 			WalletActionCheckpoint::Board(s) => Some(s),
+			_ => None,
+		}
+	}
+
+	pub fn as_board_legacy(&self) -> Option<&BoardLegacy> {
+		match self {
+			WalletActionCheckpoint::BoardLegacy(s) => Some(s),
+			_ => None,
+		}
+	}
+
+	pub fn into_board_legacy(self) -> Option<BoardLegacy> {
+		match self {
+			WalletActionCheckpoint::BoardLegacy(s) => Some(s),
 			_ => None,
 		}
 	}
@@ -165,9 +203,21 @@ impl From<ArkoorSend> for WalletActionCheckpoint {
 	}
 }
 
+impl From<ArkoorReceive> for WalletActionCheckpoint {
+	fn from(r: ArkoorReceive) -> Self {
+		WalletActionCheckpoint::ArkoorReceive(r)
+	}
+}
+
 impl From<Board> for WalletActionCheckpoint {
 	fn from(s: Board) -> Self {
 		WalletActionCheckpoint::Board(s)
+	}
+}
+
+impl From<BoardLegacy> for WalletActionCheckpoint {
+	fn from(s: BoardLegacy) -> Self {
+		WalletActionCheckpoint::BoardLegacy(s)
 	}
 }
 
@@ -385,7 +435,8 @@ impl<T, E: IntoAdvanceError> IntoAdvanceResult<T> for Result<T, E> {
 /// Extension trait that maps tonic status codes associated with rejection into
 /// the abort category and retry otherwise
 trait RetryUnlessRejected<T> {
-	/// Map the error to a [AdvanceError::Retry] unless it's a rejection
+	/// Map the error to a [AdvanceError::Retry] unless it is a rejection that
+	/// waiting cannot get past
 	///
 	/// See [StatusExt::is_rejection] for more info about rejections.
 	fn retry_unless_rejected(self) -> Result<T, AdvanceError>;
@@ -393,24 +444,27 @@ trait RetryUnlessRejected<T> {
 
 impl<T> RetryUnlessRejected<T> for Result<T, tonic::Status> {
 	fn retry_unless_rejected(self) -> Result<T, AdvanceError> {
-		self.map_err(|e| if e.is_rejection() {
-			AdvanceError::Abort(e.into())
-		} else {
-			AdvanceError::Retry(e.into())
-		})
+		self.map_err(anyhow::Error::from).retry_unless_rejected()
 	}
 }
 
 impl<T> RetryUnlessRejected<T> for anyhow::Result<T> {
 	fn retry_unless_rejected(self) -> Result<T, AdvanceError> {
-		self.map_err(|e| {
-			if let Some(s) = e.downcast_ref::<tonic::Status>() && s.is_rejection() {
-				AdvanceError::Abort(e.into())
-			} else {
-				AdvanceError::Retry(e.into())
-			}
+		self.map_err(|e| match e.downcast_ref::<tonic::Status>() {
+			Some(s) if is_final_rejection(s) => AdvanceError::Abort(e),
+			// The action stays pending, so the error must not read as a failure.
+			Some(s) if !s.in_flight_vtxos().is_empty() => AdvanceError::Retry(e.context(
+				"an input is in flight in another request; the action stays pending and is retried",
+			)),
+			_ => AdvanceError::Retry(e),
 		})
 	}
+}
+
+/// A rejection that a retry cannot get past. A rejection over inputs in
+/// flight in another request only has to wait for that request.
+fn is_final_rejection(status: &tonic::Status) -> bool {
+	status.is_rejection() && status.in_flight_vtxos().is_empty()
 }
 
 /// Whether to double-drive each action step to check reentrancy, set via the
@@ -642,13 +696,14 @@ impl Wallet {
 	}
 
 	/// Take the lock of a wallet action without waiting, and read its
-	/// checkpoint under it. `None` if another driver holds the lock.
+	/// checkpoint under it. `None` if another driver holds the lock, and an
+	/// error if the lock backend fails.
 	pub(crate) async fn try_lock_action<A>(&self, id: &WalletActionId)
 		-> anyhow::Result<Option<GuardedCheckpoint<A>>>
 	where
 		A: WalletAction,
 	{
-		match self.inner.lock_manager.try_lock(id).await {
+		match self.inner.lock_manager.try_lock(id).await? {
 			Some(guard) => Ok(Some(self.read_checkpoint(id, guard).await?)),
 			None => Ok(None),
 		}
@@ -665,7 +720,7 @@ impl Wallet {
 		self.read_checkpoint(id, guard).await
 	}
 
-	async fn read_checkpoint<A>(&self, id: &WalletActionId, guard: Box<dyn LockGuard>)
+	pub(crate) async fn read_checkpoint<A>(&self, id: &WalletActionId, guard: Box<dyn LockGuard>)
 		-> anyhow::Result<GuardedCheckpoint<A>>
 	where
 		A: WalletAction,
@@ -682,19 +737,30 @@ impl Wallet {
 	///
 	/// Holds a per-action-id in-flight guard so concurrent drives of
 	/// the same action (e.g. the periodic sync racing a user call)
-	/// don't step on each other. If another driver holds it, or the action
-	/// has finished, nothing is driven.
+	/// don't step on each other. If another driver holds it, nothing is
+	/// driven, except in [DriveMode::UntilDone], which waits for it. If the
+	/// action has finished, nothing is driven.
 	pub(crate) async fn drive_action<A>(&self, id: &WalletActionId, mode: DriveMode) -> anyhow::Result<()>
 	where
 		A: WalletAction + Into<WalletActionCheckpoint> + Clone,
 	{
-		match self.try_lock_action::<A>(id).await? {
-			Some(checkpoint) => self.drive_checkpoint(checkpoint, mode).await,
+		let checkpoint = match self.try_lock_action::<A>(id).await? {
+			Some(checkpoint) => checkpoint,
+			// A caller waiting for the end must not return while a sync pass
+			// drives the action, so it waits for the lock. Polled, as wasm
+			// timers can't take an unbounded timeout.
+			None if matches!(mode, DriveMode::UntilDone) => loop {
+				bark_runtime::sleep(crate::lock_manager::POLL_INTERVAL).await;
+				if let Some(checkpoint) = self.try_lock_action::<A>(id).await? {
+					break checkpoint;
+				}
+			},
 			None => {
 				trace!("action {} is already being driven, skipping", id);
-				Ok(())
+				return Ok(());
 			},
-		}
+		};
+		self.drive_checkpoint(checkpoint, mode).await
 	}
 
 	/// Drive a wallet action whose lock the caller already holds. The lock

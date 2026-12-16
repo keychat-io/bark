@@ -265,7 +265,8 @@ pub struct RecoveryReport {
 	/// VTXOs found in the mailbox whose key we could not derive within the gap
 	/// limit. Only the seed owner can post here, so these are most likely our own
 	/// VTXOs whose key sits beyond the gap limit; their presence means funds may
-	/// be missing and the scan can't be reported complete.
+	/// be missing and the scan can't be reported complete. Also holds VTXOs from
+	/// the xpub lookup whose reported key index does not derive their key.
 	foreign: RecoveryReportEntry,
 	/// Discovered and held for a trusted status or proof of its own exit.
 	#[serde(default, skip_serializing_if = "RecoveryReportEntry::is_empty")]
@@ -553,7 +554,8 @@ pub(crate) async fn read_recovery_page(
 			},
 			Some(Message::RoundParticipationCompleted(_)) |
 			Some(Message::IncomingLightningPayment(_)) |
-			Some(Message::LightningSendFinished(_)) => {},
+			Some(Message::LightningSendFinished(_)) |
+			Some(Message::BoardVtxoCreated(_)) => {},
 			None => {
 				report.note_malformed();
 				warn!("Mailbox returned a message with no content");
@@ -745,8 +747,11 @@ impl Wallet {
     /// existing explicit Force Exit preview/start owner, never payment adoption.
     pub(crate) async fn recovery_held_exit_candidate(&self, id:VtxoId) -> anyhow::Result<bool> {
         let body=self.get_full_vtxo(id).await?;
-        let Some((_,keypair))=self.pubkey_keypair(&body.user_pubkey()).await? else {return Ok(false);};
-        if keypair.public_key()!=body.user_pubkey() || self.properties().await?.server_pubkey!=Some(body.server_pubkey()) {return Ok(false);}
+        let Some(user_pubkey) = body.user_pubkey() else { return Ok(false); };
+        let Some((_, keypair)) = self.pubkey_keypair(&user_pubkey).await? else { return Ok(false); };
+        if keypair.public_key() != user_pubkey || self.properties().await?.server_pubkey != Some(body.server_pubkey()) {
+            return Ok(false);
+        }
         self.validate_vtxo(&body).await?;
         if self.exit_chain_evidence(&body).await?!=ExitChainEvidence::AncestorOnly {return Ok(false);}
         let endpoint=self.recovery_endpoint().await?;
@@ -841,12 +846,12 @@ impl Wallet {
 		// its window on every match, so later keys of the batch are found however
 		// the candidates are ordered. The keys of staged VTXOs are on record.
 		let staged = self.get_full_vtxos(&staged_ids).await?;
-		let pubkeys = staged.iter().chain(&new).map(|v| v.user_pubkey()).collect::<Vec<_>>();
+		let pubkeys = staged.iter().chain(&new).filter_map(|v| v.user_pubkey()).collect::<Vec<_>>();
 		let keypairs = self.find_vtxo_keypairs(pubkeys, gap_limit).await?;
 
 		let mut owned = Vec::with_capacity(new.len());
 		for vtxo in new {
-			match keypairs.get(&vtxo.user_pubkey()) {
+			match vtxo.user_pubkey().and_then(|pk| keypairs.get(&pk)) {
 				Some(_) => owned.push(vtxo),
 				None => report.push_foreign(&vtxo),
 			}
@@ -877,7 +882,7 @@ impl Wallet {
 
 		let mut ret = Vec::with_capacity(staged.len() + owned.len());
 		for vtxo in staged.into_iter().chain(owned) {
-			let Some(keypair) = keypairs.get(&vtxo.user_pubkey()) else {
+			let Some(keypair) = vtxo.user_pubkey().and_then(|k| keypairs.get(&k)) else {
 				warn!("Staged recovery vtxo {} has no key on record", vtxo.id());
 				report.push_failed_attempt(vtxo.id(), Some(vtxo.amount()));
 				continue;
@@ -1073,15 +1078,13 @@ impl Wallet {
 			}
 			match self.check_vtxo_onchain_status(report, &vtxo, false).await {
 				Ok(true) => continue,
-				Ok(false) => {},
+				Ok(false) => recovered.push(vtxo),
 				Err(error) => {
 					warn!("Could not decide recovery VTXO {} exit status: {error:#}", vtxo.id());
 					report.push_failed(vtxo.id(), Some(vtxo.amount()));
 					self.store_vtxos([&vtxo], &VtxoState::Locked { holder: holder.clone() }).await?;
-					continue;
 				},
 			}
-			recovered.push(vtxo);
 		}
 		// NB we don't use store_spendable_vtxos to avoid posting the vtxos again
 		if !recovered.is_empty() {
@@ -1306,7 +1309,7 @@ impl Wallet {
 		// Paging the whole mailbox should be done well within this window. The
 		// server rejects an expired authorization, which also ends the scan of
 		// a server that never stops serving pages.
-		let expiry = chrono::Local::now() + std::time::Duration::from_secs(10 * 60);
+		let expiry = jiff::Timestamp::now() + std::time::Duration::from_secs(10 * 60);
 		let auth = MailboxAuthorization::new(keypair, expiry);
 		let mut checkpoint = 0;
 		loop {
@@ -1365,11 +1368,11 @@ impl Wallet {
 		// One key scan for the whole batch. [`Wallet::find_vtxo_keypairs`] widens
 		// its window on every match, so later keys of the batch are found however
 		// the candidates are ordered.
-		let pubkeys = vtxos.iter().map(|v| v.user_pubkey()).collect::<Vec<_>>();
+		let pubkeys = vtxos.iter().filter_map(|v| v.user_pubkey()).collect::<Vec<_>>();
 		let keypairs = self.find_vtxo_keypairs(pubkeys, gap_limit).await?;
 		let mut owned = Vec::with_capacity(vtxos.len());
 		for vtxo in vtxos {
-			match keypairs.get(&vtxo.user_pubkey()) {
+			match vtxo.user_pubkey().and_then(|key| keypairs.get(&key)) {
 				Some(keypair) => owned.push((vtxo, *keypair)),
 				None => {
 					self.store_vtxos([&vtxo], &VtxoState::Locked { holder: None })
@@ -1549,7 +1552,7 @@ impl Wallet {
 		loop {
 			// Each request is signed anew, so a long scan never outlives its
 			// authorization.
-			let expiry = chrono::Local::now() + std::time::Duration::from_secs(60);
+			let expiry = jiff::Timestamp::now() + std::time::Duration::from_secs(60);
 			let auth = XpubRecoveryAuthorization::new(
 				&self.inner.seed.vtxo,
 				ark_info.server_pubkey,
@@ -1595,7 +1598,7 @@ impl Wallet {
 				// The index is only trusted once it derives the key of the VTXO.
 				let index = entry.derivation_index;
 				if index >= NB_NORMAL_CHILDREN
-					|| self.inner.seed.derive_vtxo_keypair(index).public_key() != vtxo.user_pubkey()
+					|| Some(self.inner.seed.derive_vtxo_keypair(index).public_key()) != vtxo.user_pubkey()
 				{
 					warn!(
 						"Recovery vtxo {} is not owned by key {index} of our xpub",
@@ -1666,7 +1669,7 @@ impl Wallet {
 	/// transaction in the mempool/chain are required again for every ID.
 	pub async fn resume_recovered_exits(&self, ids: &[VtxoId]) -> anyhow::Result<()> {
 		let (vtxos, _, _) = self.fetch_vtxos(ids).await?;
-		let pubkeys = vtxos.values().map(|v| v.user_pubkey()).collect::<Vec<_>>();
+		let pubkeys = vtxos.values().filter_map(|v| v.user_pubkey()).collect::<Vec<_>>();
 		let keys = self
 			.find_vtxo_keypairs(pubkeys, self.inner.config.vtxo_key_gap_limit)
 			.await?;
@@ -1676,7 +1679,7 @@ impl Wallet {
 				.get(id)
 				.context("recorded recovered exit body unavailable")?;
 			anyhow::ensure!(
-				keys.contains_key(&vtxo.user_pubkey()),
+				vtxo.user_pubkey().is_some_and(|key| keys.contains_key(&key)),
 				"recorded recovered exit is not owned by this wallet"
 			);
 			self.validate_vtxo(vtxo).await?;
@@ -1890,8 +1893,9 @@ impl Wallet {
 		let mut report = RecoveryReport::default();
 		for chunk in ids.chunks(MAX_NB_VTXO_IDS) {
 			for body in self.inner.db.get_full_vtxos(chunk).await? {
-				let owns_key = self.pubkey_keypair(&body.user_pubkey()).await?
-					.is_some_and(|(_, key)| key.public_key() == body.user_pubkey());
+				let Some(user_pubkey) = body.user_pubkey() else { continue; };
+				let owns_key = self.pubkey_keypair(&user_pubkey).await?
+					.is_some_and(|(_, key)| key.public_key() == user_pubkey);
 				if !owns_key || pin != body.server_pubkey() || self.validate_vtxo(&body).await.is_err() {
 					continue;
 				}
@@ -1915,7 +1919,7 @@ impl Wallet {
 			bodies.sort_unstable_by_key(|body| body.id());
 			for body in bodies {
 				digest.input(sha256::Hash::hash(&body.serialize()).as_byte_array());
-				keys.insert(body.user_pubkey());
+				keys.extend(body.user_pubkey());
 			}
 		}
 		Ok((sha256::Hash::from_engine(digest).to_byte_array(), keys))
@@ -1984,10 +1988,11 @@ impl Wallet {
 		for chunk in ids.chunks(MAX_NB_VTXO_IDS) {
 			let bodies = evidence.get_full_vtxos(chunk).await?;
 			for body in &bodies {
-				if let Some(index) = evidence.get_public_key_idx(&body.user_pubkey()).await? {
+				let Some(user_pubkey) = body.user_pubkey() else { continue; };
+				if let Some(index) = evidence.get_public_key_idx(&user_pubkey).await? {
 					if index < NB_NORMAL_CHILDREN
 						&& self.inner.seed.derive_vtxo_keypair(index).public_key()
-							== body.user_pubkey()
+							== user_pubkey
 					{
 						reveal_vtxo_keys_up_to(self, index).await?;
 					}
@@ -2047,20 +2052,22 @@ impl Wallet {
 			.server_pubkey
 			.context("recovery wallet has no fixed pin")?;
 		let mut bodies = HashMap::new();
-        for id in ids {
-            let mut body=self.inner.db.get_full_vtxo(*id).await?;
-            if body.is_none() {
-                if let Some(evidence)=evidence {
-                    body=evidence.get_full_vtxo(*id).await?;
-                    if let Some(body)=body.as_ref() {
-                        if let Some(index)=evidence.get_public_key_idx(&body.user_pubkey()).await? {
-                            if index<NB_NORMAL_CHILDREN && self.inner.seed.derive_vtxo_keypair(index).public_key()==body.user_pubkey() {reveal_vtxo_keys_up_to(self, index).await?;}
-                        }
-                    }
-                }
-            }
-            bodies.insert(*id,body.context("recorded recovery exit body unavailable")?);
-        }
+		for id in ids {
+			let mut body = self.inner.db.get_full_vtxo(*id).await?;
+			if let (None, Some(evidence)) = (&body, evidence) {
+				body = evidence.get_full_vtxo(*id).await?;
+				if let Some(user_pubkey) = body.as_ref().and_then(|body| body.user_pubkey()) {
+					if let Some(index) = evidence.get_public_key_idx(&user_pubkey).await? {
+						if index < NB_NORMAL_CHILDREN
+							&& self.inner.seed.derive_vtxo_keypair(index).public_key() == user_pubkey
+						{
+							reveal_vtxo_keys_up_to(self, index).await?;
+						}
+					}
+				}
+			}
+			bodies.insert(*id, body.context("recorded recovery exit body unavailable")?);
+		}
 		self.resume_owned_exit_bodies(ids, bodies, pin).await
 	}
 
@@ -2070,7 +2077,7 @@ impl Wallet {
 		bodies: HashMap<VtxoId, Vtxo<Full>>,
 		pin: bitcoin::secp256k1::PublicKey,
 	) -> anyhow::Result<()> {
-		let pubkeys = bodies.values().map(|v| v.user_pubkey()).collect::<Vec<_>>();
+		let pubkeys = bodies.values().filter_map(|v| v.user_pubkey()).collect::<Vec<_>>();
 		let keys = self
 			.find_vtxo_keypairs(pubkeys, self.inner.config.vtxo_key_gap_limit)
 			.await?;
@@ -2080,7 +2087,7 @@ impl Wallet {
 				.get(id)
 				.context("recorded recovery exit body unavailable")?;
 			anyhow::ensure!(
-				keys.contains_key(&vtxo.user_pubkey()) && vtxo.server_pubkey() == pin,
+				vtxo.user_pubkey().is_some_and(|key| keys.contains_key(&key)) && vtxo.server_pubkey() == pin,
 				"recorded recovery exit does not belong to this epoch pin"
 			);
 			self.validate_vtxo(vtxo).await?;

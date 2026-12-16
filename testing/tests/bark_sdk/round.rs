@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bitcoin::hashes::Hash;
@@ -7,7 +8,12 @@ use tokio_stream::StreamExt;
 use ark::VtxoId;
 use ark::fees::RefreshFees;
 use ark::rounds::RoundEvent;
+use ark::tree::signed::UnlockPreimage;
+use ark::vtxo::VTXO_DUST;
 use bark::movement::MovementStatus;
+use bark::AutoRefreshStrategy;
+use bark::persist::models::{StoredRoundState, Unlocked};
+use bark::refresh::MaintenanceRefresh;
 use bark::round::RoundFlowKind;
 use bark::subsystem::RoundMovement;
 use bark::vtxo::{VtxoLockHolder, VtxoState};
@@ -19,16 +25,20 @@ use ark_testing::{btc, sat, secs, TestContext};
 use ark_testing::constants::ROUND_CONFIRMATIONS;
 use ark_testing::daemon::captaind::{self, ArkClient, Captaind};
 use ark_testing::util::{FutureExt, poll_interval};
+use ark_testing::refresh_schedule::{assert_scheduled_since, refresh_generation};
 
 /// A captaind proxy that rejects any round submission — interactive
 /// (`submit_payment`) or delegated (`submit_round_participation`) — whose inputs
 /// include one of the armed `bad` vtxos, mimicking the real server:
 /// `InvalidArgument` carrying every offending id in the `identifiers` metadata.
-/// The list is shared and set *after* boarding (boards flow through while it's
-/// empty), so we can board through the proxy and only then poison inputs.
+/// The list is shared and armed *after* boarding (boards flow through
+/// meanwhile), so we can board through the proxy and only then poison inputs.
+///
+/// Until armed, it refuses every delegated submission, so the wallet's
+/// scheduled refreshes cannot refresh the inputs before the test poisons them.
 #[derive(Clone)]
 struct RejectVtxoProxy {
-	bad: Arc<Mutex<Vec<VtxoId>>>,
+	bad: Arc<Mutex<Option<Vec<VtxoId>>>>,
 }
 
 impl RejectVtxoProxy {
@@ -43,11 +53,11 @@ impl RejectVtxoProxy {
 		status
 	}
 
-	/// The armed bad vtxos that appear in `inputs`.
-	fn rejected(&self, inputs: &[protos::InputVtxo]) -> Vec<VtxoId> {
-		self.bad.lock().unwrap().iter().copied()
+	/// The armed bad vtxos that appear in `inputs`, or `None` while unarmed.
+	fn rejected(&self, inputs: &[protos::InputVtxo]) -> Option<Vec<VtxoId>> {
+		Some(self.bad.lock().unwrap().as_ref()?.iter().copied()
 			.filter(|bad| inputs.iter().any(|i| i.vtxo_id == bad.to_bytes().to_vec()))
-			.collect()
+			.collect())
 	}
 }
 
@@ -56,8 +66,7 @@ impl captaind::proxy::ArkRpcProxy for RejectVtxoProxy {
 	async fn submit_payment(
 		&self, upstream: &mut ArkClient, req: protos::SubmitPaymentRequest,
 	) -> Result<protos::SubmitPaymentResponse, tonic::Status> {
-		let bad = self.rejected(&req.input_vtxos);
-		if !bad.is_empty() {
+		if let Some(bad) = self.rejected(&req.input_vtxos) && !bad.is_empty() {
 			return Err(Self::rejection(&bad));
 		}
 		Ok(upstream.submit_payment(req).await?.into_inner())
@@ -66,9 +75,10 @@ impl captaind::proxy::ArkRpcProxy for RejectVtxoProxy {
 	async fn submit_round_participation(
 		&self, upstream: &mut ArkClient, req: protos::RoundParticipationRequest,
 	) -> Result<protos::RoundParticipationResponse, tonic::Status> {
-		let bad = self.rejected(&req.input_vtxos);
-		if !bad.is_empty() {
-			return Err(Self::rejection(&bad));
+		match self.rejected(&req.input_vtxos) {
+			None => return Err(tonic::Status::unavailable("delegated refreshes are off")),
+			Some(bad) if !bad.is_empty() => return Err(Self::rejection(&bad)),
+			Some(_) => {},
 		}
 		Ok(upstream.submit_round_participation(req).await?.into_inner())
 	}
@@ -79,18 +89,22 @@ impl captaind::proxy::ArkRpcProxy for RejectVtxoProxy {
 /// smaller one as unusable. Returns `(wallet, proxy, bad_id, good_id)`; keep
 /// `proxy` alive (dropping it shuts it down).
 ///
-/// The wallet runs in `daemon_manual_sync` mode: the background daemon's
+/// The wallet runs in `daemon.manual_sync` mode: the background daemon's
 /// round-event process is disabled so it can't race the test's own refresh
 /// calls to join the same attempt for the same vtxos.
 async fn setup_bark_sdk_with_rejected_vtxo(
 	ctx: &TestContext,
 	srv: &Captaind,
+	strategy: AutoRefreshStrategy,
 ) -> (bark::Wallet, captaind::proxy::ArkRpcProxyServer, VtxoId, VtxoId) {
-	let bad = Arc::new(Mutex::new(Vec::<VtxoId>::new()));
+	let bad = Arc::new(Mutex::new(None));
 	let proxy = srv.start_proxy_no_mailbox(RejectVtxoProxy { bad: bad.clone() }).await;
 
 	let wallet = ctx.bark_sdk("bark", &proxy)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(move |c| {
+			c.daemon.manual_sync = true;
+			c.auto_refresh_strategy = strategy;
+		})
 		.boarded(sat(300_000))
 		.boarded(sat(400_000))
 		.create().await;
@@ -100,7 +114,7 @@ async fn setup_bark_sdk_with_rejected_vtxo(
 	let bad_id = vtxos.iter().min_by_key(|v| v.amount()).unwrap().id();
 	let good_id = vtxos.iter().max_by_key(|v| v.amount()).unwrap().id();
 
-	*bad.lock().unwrap() = vec![bad_id];
+	*bad.lock().unwrap() = Some(vec![bad_id]);
 	(wallet, proxy, bad_id, good_id)
 }
 
@@ -138,7 +152,9 @@ async fn assert_dropped_and_retried_movements(
 async fn manual_refresh_delegated_does_not_drop_rejected_vtxo() {
 	let ctx = TestContext::new("bark_sdk/manual_refresh_delegated_does_not_drop_rejected_vtxo").await;
 	let srv = ctx.captaind("server").funded(btc(1)).create().await;
-	let (wallet, _proxy, bad_id, good_id) = setup_bark_sdk_with_rejected_vtxo(&ctx, &srv).await;
+	let (wallet, _proxy, bad_id, good_id) = setup_bark_sdk_with_rejected_vtxo(
+		&ctx, &srv, AutoRefreshStrategy::SelfSigned,
+	).await;
 
 	// An explicit delegated refresh of BOTH vtxos must error out, not silently drop the
 	// rejected input and submit the rest.
@@ -165,7 +181,9 @@ async fn manual_refresh_delegated_does_not_drop_rejected_vtxo() {
 async fn manual_maintenance_refresh_drops_server_rejected_vtxo() {
 	let ctx = TestContext::new("bark_sdk/manual_maintenance_refresh_drops_server_rejected_vtxo").await;
 	let srv = ctx.captaind("server").funded(btc(1)).create().await;
-	let (wallet, _proxy, bad_id, good_id) = setup_bark_sdk_with_rejected_vtxo(&ctx, &srv).await;
+	let (wallet, _proxy, bad_id, good_id) = setup_bark_sdk_with_rejected_vtxo(
+		&ctx, &srv, AutoRefreshStrategy::SelfSigned,
+	).await;
 
 	// Age both vtxos so they are due for refresh.
 	ctx.generate_blocks(srv.config().vtxo_lifetime.to_u32()).await;
@@ -181,7 +199,8 @@ async fn manual_maintenance_refresh_drops_server_rejected_vtxo() {
 		},
 	);
 	let status = res.expect("maintenance refresh must not fail wholesale around a rejected input");
-	assert!(status.is_some(), "maintenance refresh should have refreshed the healthy vtxo");
+	assert!(matches!(status, Some(MaintenanceRefresh::SelfSigned(_))),
+		"maintenance refresh should have refreshed the healthy vtxo: {status:?}");
 
 	// Confirm the round and sync until the refresh settles: `good` is forfeited and replaced
 	// by the round output (back to two spendable vtxos), while `bad` is left untouched. We
@@ -210,6 +229,21 @@ async fn manual_maintenance_refresh_drops_server_rejected_vtxo() {
 	assert_dropped_and_retried_movements(&wallet, bad_id, good_id).await;
 }
 
+/// The pending round states except the delegated ones.
+async fn interactive_round_states(wallet: &bark::Wallet) -> Vec<StoredRoundState<Unlocked>> {
+	wallet.pending_round_states().await.expect("round states").into_iter()
+		.filter(|s| s.state().flow_kind() != RoundFlowKind::DelegatedPending)
+		.collect()
+}
+
+/// The pending delegated participations holding any of `ids`.
+async fn delegated_states_holding(wallet: &bark::Wallet, ids: &[VtxoId]) -> Vec<StoredRoundState<Unlocked>> {
+	wallet.pending_round_states().await.expect("round states").into_iter()
+		.filter(|s| s.state().flow_kind() == RoundFlowKind::DelegatedPending)
+		.filter(|s| s.state().participation().inputs.iter().any(|v| ids.contains(&v.id())))
+		.collect()
+}
+
 async fn participation_status(srv: &Captaind, unlock_hash: Vec<u8>) -> i32 {
 	srv.get_public_rpc().await
 		.round_participation_status(protos::RoundParticipationStatusRequest {
@@ -227,7 +261,7 @@ async fn interactive_participation_wins_over_delegated() {
 	let srv = ctx.captaind("server").funded(btc(10)).create().await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(800_000))
 		.create().await;
 
@@ -275,7 +309,7 @@ async fn finished_round_supersedes_pending_delegated_participation() {
 	let srv = ctx.captaind("server").funded(btc(10)).create().await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(800_000))
 		.create().await;
 
@@ -326,7 +360,7 @@ async fn resubmission_over_in_flight_delegated_inputs_is_rejected() {
 	}).funded(btc(10)).create().await;
 
 	let delegated = ctx.bark_sdk("delegated", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(800_000))
 		.create().await;
 	let [vtxo] = delegated.spendable_vtxos().await.expect("list vtxos")
@@ -336,7 +370,7 @@ async fn resubmission_over_in_flight_delegated_inputs_is_rejected() {
 	// An interactive participant we drive by hand: it keeps the attempt open
 	// in its signing phase, which comes after the delegated sign-ups.
 	let interactive = ctx.bark_sdk("interactive", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(800_000))
 		.create().await;
 	let [other] = interactive.spendable_vtxos().await.expect("list vtxos")
@@ -412,7 +446,7 @@ async fn scheduled_delegated_refresh_waits_for_height() {
 	let srv = ctx.captaind("server").funded(btc(1)).create().await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(300_000))
 		.create().await;
 
@@ -476,7 +510,7 @@ async fn scheduled_delegated_refresh_refuses_unexitable_replacements() {
 		.create().await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(300_000))
 		.create().await;
 
@@ -530,6 +564,92 @@ async fn scheduled_delegated_refresh_refuses_unexitable_replacements() {
 	);
 }
 
+/// A captaind proxy that, while armed, fails every forfeit nonce request
+#[derive(Clone, Default)]
+struct FailForfeitNoncesProxy {
+	armed: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl captaind::proxy::ArkRpcProxy for FailForfeitNoncesProxy {
+	async fn request_forfeit_nonces(
+		&self, upstream: &mut ArkClient, req: protos::ForfeitNoncesRequest,
+	) -> Result<protos::ForfeitNoncesResponse, tonic::Status> {
+		if self.armed.load(Ordering::SeqCst) {
+			return Err(tonic::Status::unavailable("no forfeit nonces"));
+		}
+		Ok(upstream.request_forfeit_nonces(req).await?.into_inner())
+	}
+}
+
+/// Like [scheduled_delegated_refresh_refuses_unexitable_replacements], but the
+/// wallet already got the leaves of its replacements cosigned in an earlier
+/// sync that failed before the forfeits went out. A server that stalls the
+/// forfeit nonces until the replacements leave no room for a unilateral exit
+/// must still not get our forfeits.
+#[tokio::test]
+async fn delegated_refresh_rechecks_exit_room_after_failed_forfeit_nonces() {
+	// Pin the vtxo lifetime: the test walks the chain right up to the
+	// input's expiry.
+	const VTXO_LIFETIME: u16 = 432;
+
+	let ctx = TestContext::new(
+		"bark_sdk/delegated_refresh_rechecks_exit_room_after_failed_forfeit_nonces",
+	).await;
+	let srv = ctx.captaind("server").funded(btc(1))
+		.cfg(|cfg| cfg.vtxo_lifetime = BlockDelta::new(VTXO_LIFETIME))
+		.create().await;
+	let proxy = FailForfeitNoncesProxy::default();
+	let proxy_srv = srv.start_proxy_no_mailbox(proxy.clone()).await;
+
+	let wallet = ctx.bark_sdk("bark", &proxy_srv)
+		.cfg(|c| c.daemon.manual_sync = true)
+		.boarded(sat(300_000))
+		.create().await;
+
+	let vtxos = wallet.spendable_vtxos().await.expect("list vtxos");
+	assert_eq!(vtxos.len(), 1, "expected one boarded vtxo");
+	let input_id = vtxos[0].id();
+	let input_expiry = vtxos[0].expiry_height();
+
+	let round = wallet.refresh_vtxos_delegated(vec![input_id]).await
+		.expect("submit delegated refresh")
+		.expect("a participation should have been submitted");
+	let round_id = round.id();
+	let unlock_hash = round.state().unlock_hash()
+		.expect("delegated participation carries an unlock hash")
+		.to_byte_array().to_vec();
+	drop(round);
+
+	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
+	srv.trigger_round().await;
+	log_round_finished.recv().wait(Duration::from_secs(60)).await
+		.expect("round should include the delegated refresh");
+	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+
+	// The replacements still leave room for an exit here, so this sync gets
+	// as far as asking for the forfeit nonces.
+	proxy.armed.store(true, Ordering::SeqCst);
+	wallet.sync_pending_rounds().await.expect("sync pending rounds");
+
+	// Advance to the last block on which our input is still alive, where the
+	// replacements no longer leave room for an exit.
+	let tip = srv.bitcoind().get_block_count().await as u32;
+	ctx.generate_blocks(input_expiry.to_u32() - 1 - tip).await;
+	proxy.armed.store(false, Ordering::SeqCst);
+	wallet.sync_pending_rounds().await.expect("sync pending rounds");
+
+	assert_ne!(
+		participation_status(&srv, unlock_hash).await,
+		protos::RoundParticipationStatus::RoundPartReleased as i32,
+		"the wallet must not have sent forfeits for unexitable replacements",
+	);
+	let pending = wallet.pending_round_states().await.expect("pending round states");
+	assert!(pending.iter().any(|s| s.id() == round_id),
+		"the refused refresh must stay pending rather than be recorded as successful",
+	);
+}
+
 /// The mirror image of
 /// [scheduled_delegated_refresh_refuses_unexitable_replacements]: when the
 /// inputs have expired along with the replacements, there is nothing left to
@@ -550,7 +670,7 @@ async fn delegated_refresh_completes_with_expired_inputs() {
 		.create().await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(300_000))
 		.create().await;
 
@@ -624,6 +744,137 @@ async fn delegated_refresh_completes_with_expired_inputs() {
 	);
 }
 
+/// A captaind proxy that, once armed, plays a server that takes the forfeits of
+/// a delegated refresh but holds back the unlock preimage: it passes the
+/// forfeits on and withholds the reply, then claims not to know the
+/// participation. It keeps the preimage the server released so the test can
+/// play the part of the chain revealing it.
+#[derive(Clone, Default)]
+struct WithholdPreimageProxy {
+	armed: Arc<AtomicBool>,
+	released_preimage: Arc<Mutex<Option<UnlockPreimage>>>,
+}
+
+#[async_trait::async_trait]
+impl captaind::proxy::ArkRpcProxy for WithholdPreimageProxy {
+	async fn round_participation_status(
+		&self, upstream: &mut ArkClient, req: protos::RoundParticipationStatusRequest,
+	) -> Result<protos::RoundParticipationStatusResponse, tonic::Status> {
+		if self.armed.load(Ordering::SeqCst) && self.released_preimage.lock().unwrap().is_some() {
+			return Err(tonic::Status::not_found("round participation not found"));
+		}
+		Ok(upstream.round_participation_status(req).await?.into_inner())
+	}
+
+	async fn forfeit_vtxos(
+		&self, upstream: &mut ArkClient, req: protos::ForfeitVtxosRequest,
+	) -> Result<protos::ForfeitVtxosResponse, tonic::Status> {
+		let resp = upstream.forfeit_vtxos(req).await?.into_inner();
+		if !self.armed.load(Ordering::SeqCst) {
+			return Ok(resp);
+		}
+		let preimage = resp.unlock_preimage.as_slice().try_into().expect("32-byte preimage");
+		*self.released_preimage.lock().unwrap() = Some(preimage);
+		Err(tonic::Status::unavailable("withholding the unlock preimage"))
+	}
+}
+
+/// Once the wallet sent the forfeits of a delegated refresh, the server holds
+/// its inputs, so the wallet must keep what it needs to claim the
+/// replacements: the funding tx and the cosigned replacement VTXOs, stored
+/// before the forfeits go out. A server that withholds the preimage and then
+/// reports the participation as not found must not make the wallet drop the
+/// round and hand the forfeited inputs back as spendable.
+#[tokio::test]
+async fn delegated_refresh_keeps_forfeited_round_when_server_withholds_preimage() {
+	let ctx = TestContext::new(
+		"bark_sdk/delegated_refresh_keeps_forfeited_round_when_server_withholds_preimage",
+	).await;
+	let srv = ctx.captaind("server").funded(btc(1)).create().await;
+	let proxy = WithholdPreimageProxy::default();
+	let proxy_srv = srv.start_proxy_no_mailbox(proxy.clone()).await;
+
+	let wallet = ctx.bark_sdk("bark", &proxy_srv)
+		.cfg(|c| c.daemon.manual_sync = true)
+		.boarded(sat(300_000))
+		.create().await;
+
+	let vtxos = wallet.spendable_vtxos().await.expect("list vtxos");
+	assert_eq!(vtxos.len(), 1, "expected one boarded vtxo");
+	let input_id = vtxos[0].id();
+
+	let round = wallet.refresh_vtxos_delegated(vec![input_id]).await
+		.expect("submit delegated refresh")
+		.expect("a participation should have been submitted");
+	let round_id = round.id();
+	drop(round);
+
+	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
+	srv.trigger_round().await;
+	log_round_finished.recv().wait(Duration::from_secs(60)).await
+		.expect("round should include the delegated refresh");
+	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+
+	proxy.armed.store(true, Ordering::SeqCst);
+
+	// The first sync sends the forfeits and loses the reply. The second one
+	// hears the participation is not found.
+	wallet.sync_pending_rounds().await.expect("sync pending rounds");
+	let preimage = proxy.released_preimage.lock().unwrap()
+		.expect("the server should have accepted the forfeits");
+	wallet.sync_pending_rounds().await.expect("sync pending rounds");
+
+	let stored = wallet.pending_round_states().await.expect("pending round states")
+		.into_iter().find(|s| s.id() == round_id)
+		.expect("a round whose forfeits went out must stay tracked");
+	let funding_tx = stored.state().funding_tx()
+		.expect("the round's funding tx should be stored").clone();
+	let mut outputs = stored.state().output_vtxos()
+		.expect("the replacement VTXOs should be stored").to_vec();
+	assert_eq!(outputs.len(), 1, "expected one replacement VTXO");
+	// The server can only claim the inputs by revealing the preimage, and the
+	// stored replacements must then be claimable without the server.
+	for output in &mut outputs {
+		assert!(output.provide_unlock_preimage(preimage),
+			"the stored replacement {} should be locked by the released preimage", output.id(),
+		);
+		output.validate(&funding_tx).expect("the stored replacement should be fully signed");
+	}
+
+	assert!(
+		matches!(wallet.get_vtxo_by_id(input_id).await.expect("input vtxo").state,
+			VtxoState::Locked { .. }),
+		"the forfeited input must not become spendable again",
+	);
+	let refresh_status = |movements: Vec<bark::movement::Movement>| movements.into_iter()
+		.filter(|m| m.subsystem.name == "bark.round" && m.subsystem.kind == "refresh")
+		.find(|m| m.input_vtxos.contains(&input_id))
+		.expect("expected a refresh movement for the boarded vtxo")
+		.status;
+	assert_eq!(refresh_status(wallet.history().await.expect("list movements")),
+		MovementStatus::Pending,
+		"the refresh must not be recorded as failed",
+	);
+
+	// Once the server answers again, the refresh completes.
+	proxy.armed.store(false, Ordering::SeqCst);
+	let statuses = wallet.sync_pending_rounds().await.expect("sync pending rounds");
+	let status = statuses.get(&round_id)
+		.expect("the pending round should have been synced without error");
+	assert!(status.is_success(), "the refresh should complete, got {status:?}");
+	assert_eq!(wallet.get_vtxo_by_id(input_id).await.expect("input vtxo").state,
+		VtxoState::Spent,
+		"the forfeited input should be marked spent",
+	);
+	assert_eq!(wallet.get_vtxo_by_id(outputs[0].id()).await.expect("output vtxo").state,
+		VtxoState::Spendable,
+		"the replacement should be spendable",
+	);
+	assert_eq!(refresh_status(wallet.history().await.expect("list movements")),
+		MovementStatus::Successful,
+	);
+}
+
 /// When *every* VTXO due for refresh is rejected by the server as unusable, the
 /// delegated maintenance retry loop drops them all and is left with an empty
 /// batch. It must surface that as an error rather than silently reporting
@@ -634,11 +885,14 @@ async fn maintenance_refresh_delegated_errors_when_all_inputs_unspendable() {
 	let ctx = TestContext::new("bark_sdk/maintenance_refresh_delegated_errors_when_all_inputs_unspendable").await;
 	let srv = ctx.captaind("server").funded(btc(1)).create().await;
 
-	let bad = Arc::new(Mutex::new(Vec::<VtxoId>::new()));
+	let bad = Arc::new(Mutex::new(None));
 	let proxy = srv.start_proxy_no_mailbox(RejectVtxoProxy { bad: bad.clone() }).await;
 
 	let wallet = ctx.bark_sdk("bark", &proxy)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| {
+			c.daemon.manual_sync = true;
+			c.auto_refresh_strategy = AutoRefreshStrategy::Delegated;
+		})
 		.boarded(sat(300_000))
 		.boarded(sat(400_000))
 		.create().await;
@@ -648,11 +902,11 @@ async fn maintenance_refresh_delegated_errors_when_all_inputs_unspendable() {
 
 	// Age both vtxos so they are due for refresh, then poison the whole batch.
 	ctx.generate_blocks(srv.config().vtxo_lifetime.to_u32()).await;
-	*bad.lock().unwrap() = vtxos.iter().map(|v| v.id()).collect();
+	*bad.lock().unwrap() = Some(vtxos.iter().map(|v| v.id()).collect());
 
 	// The batch is submitted, every input is rejected and excluded, and the loop
 	// then finds nothing left to refresh — which must be an error, not `Ok(None)`.
-	let res = wallet.maybe_schedule_maintenance_refresh_delegated().await;
+	let res = wallet.maintenance_refresh().await;
 	assert!(
 		res.is_err(),
 		"delegated maintenance must error when every input is rejected as unusable; got {res:?}",
@@ -667,11 +921,14 @@ async fn maintenance_refresh_delegated_errors_when_all_inputs_unspendable() {
 async fn maintenance_refresh_delegated_drops_server_rejected_vtxo() {
 	let ctx = TestContext::new("bark_sdk/maintenance_refresh_delegated_drops_server_rejected_vtxo").await;
 	let srv = ctx.captaind("server").funded(btc(1)).create().await;
-	let (wallet, _proxy, bad_id, good_id) = setup_bark_sdk_with_rejected_vtxo(&ctx, &srv).await;
+	let (wallet, _proxy, bad_id, good_id) = setup_bark_sdk_with_rejected_vtxo(
+		&ctx, &srv, AutoRefreshStrategy::Delegated,
+	).await;
 
 	ctx.generate_blocks(srv.config().vtxo_lifetime.to_u32()).await;
-	wallet.maybe_schedule_maintenance_refresh_delegated().await
+	let res = wallet.maintenance_refresh().await
 		.expect("delegated maintenance should schedule a refresh, dropping the rejected input");
+	assert!(matches!(res, Some(MaintenanceRefresh::Delegated(_))), "{res:?}");
 	srv.trigger_round().await;
 
 	// Confirm the round and sync until the refresh settles: `good` is forfeited and replaced
@@ -705,12 +962,13 @@ async fn maintenance_refresh_delegated_drops_server_rejected_vtxo() {
 /// mempool, a sync locks the inputs under the refresh movement, and the round
 /// subsystem reports them as its pending inputs. When the round confirms the
 #[tokio::test]
+#[allow(deprecated)]
 async fn delegated_round_locks_inputs_once_issued() {
 	let ctx = TestContext::new("bark_sdk/delegated_round_locks_inputs_once_issued").await;
 	let srv = ctx.captaind("server").funded(btc(10)).create().await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(800_000))
 		.create().await;
 
@@ -758,12 +1016,12 @@ async fn delegated_round_locks_inputs_once_issued() {
 	for _ in 0..30 {
 		wallet.chain().invalidate_caches().await;
 		wallet.sync().await;
-		if wallet.pending_round_states().await.expect("round states").is_empty() {
+		if delegated_states_holding(&wallet, &ids).await.is_empty() {
 			break;
 		}
 		tokio::time::sleep(poll_interval()).await;
 	}
-	assert!(wallet.pending_round_states().await.expect("round states").is_empty(),
+	assert!(delegated_states_holding(&wallet, &ids).await.is_empty(),
 		"the delegated participation must be finished",
 	);
 	let new_ids = wallet.spendable_vtxos().await.expect("list vtxos")
@@ -803,7 +1061,7 @@ async fn round_inputs_locked_only_from_attempt_start() {
 
 	// An abandoned participation cancels cleanly: nothing was ever locked.
 	wallet.cancel_pending_round(state_id).await.unwrap();
-	assert!(wallet.pending_round_states().await.unwrap().is_empty());
+	assert!(interactive_round_states(&wallet).await.is_empty());
 	assert_eq!(wallet.get_vtxo_by_id(vtxo_id).await.unwrap().state, VtxoState::Spendable);
 
 	// Join again and drive the round stepwise: the input must be locked
@@ -891,16 +1149,19 @@ async fn round_participation_shrinks_when_inputs_are_taken() {
 	let [new_vtxo] = wallet.spendable_vtxos().await.unwrap()
 		.try_into().expect("should have exactly one spendable vtxo");
 	assert_ne!(new_vtxo.vtxo.id(), kept);
-	assert!(wallet.pending_round_states().await.unwrap().is_empty());
+	assert!(interactive_round_states(&wallet).await.is_empty());
 
-	// Check round movement in history
+	// Check round movement in history. The new VTXO's scheduled refresh has
+	// a pending movement too.
 	let movements = wallet.history().await.unwrap();
-	assert_eq!(movements[0].subsystem.name, "bark.round");
-	assert_eq!(movements[0].subsystem.kind, "refresh");
-	assert_eq!(movements[0].input_vtxos.len(), 1);
-	assert_eq!(movements[0].input_vtxos[0], kept);
-	assert_eq!(movements[0].output_vtxos.len(), 1);
-	assert_eq!(movements[0].output_vtxos[0], new_vtxo.vtxo.id());
+	let refresh = movements.iter().find(|m| m.status == MovementStatus::Successful)
+		.expect("the round's movement");
+	assert_eq!(refresh.subsystem.name, "bark.round");
+	assert_eq!(refresh.subsystem.kind, "refresh");
+	assert_eq!(refresh.input_vtxos.len(), 1);
+	assert_eq!(refresh.input_vtxos[0], kept);
+	assert_eq!(refresh.output_vtxos.len(), 1);
+	assert_eq!(refresh.output_vtxos[0], new_vtxo.vtxo.id());
 
 	// Now the all-inputs-taken case: the participation fails cleanly.
 	wallet.unlock_vtxos(vec![taken], Some(holder.clone())).await.unwrap();
@@ -915,7 +1176,7 @@ async fn round_participation_shrinks_when_inputs_are_taken() {
 	);
 	res.unwrap();
 
-	assert!(wallet.pending_round_states().await.unwrap().is_empty(),
+	assert!(interactive_round_states(&wallet).await.is_empty(),
 		"a participation with no usable inputs left should fail and be removed");
 	assert_eq!(
 		wallet.get_vtxo_by_id(taken).await.unwrap().state,
@@ -959,7 +1220,7 @@ async fn pending_participation_drops_consumed_inputs_on_sync() {
 	wallet.mark_vtxos_as_spent(vec![a]).await.unwrap();
 	wallet.sync().await;
 
-	let pending = wallet.pending_round_states().await.unwrap();
+	let pending = interactive_round_states(&wallet).await;
 	assert_eq!(pending.len(), 1);
 	assert_eq!(pending[0].id(), state_id);
 	let inputs = pending[0].state().participation().inputs.iter()
@@ -971,7 +1232,7 @@ async fn pending_participation_drops_consumed_inputs_on_sync() {
 	wallet.lock_vtxos(vec![b], Some(holder)).await.unwrap();
 	wallet.mark_vtxos_as_spent(vec![b]).await.unwrap();
 	wallet.sync().await;
-	assert!(wallet.pending_round_states().await.unwrap().is_empty(),
+	assert!(interactive_round_states(&wallet).await.is_empty(),
 		"a participation with all inputs spent should be canceled");
 }
 
@@ -1014,14 +1275,65 @@ async fn participation_is_canceled_when_the_remainder_cannot_stand_alone() {
 		.unwrap().expect("should build participation");
 	wallet.join_next_round(participation, Some(RoundMovement::Refresh)).await.unwrap();
 
-	// The big input is consumed while the participation waits.
+	// The big input is consumed while the participation waits, and the
+	// canceled participation releases the other one to the schedule.
+	let generation = refresh_generation(&wallet);
 	let holder = VtxoLockHolder::Action { id: "other-op-test-action".to_string() };
 	wallet.lock_vtxos(vec![a], Some(holder)).await.unwrap();
 	wallet.mark_vtxos_as_spent(vec![a]).await.unwrap();
 	wallet.sync().await;
 
-	assert!(wallet.pending_round_states().await.unwrap().is_empty(),
+	assert!(interactive_round_states(&wallet).await.is_empty(),
 		"a participation whose remainder cannot be refreshed should be canceled");
+	assert_eq!(wallet.get_vtxo_by_id(b).await.unwrap().state, VtxoState::Spendable,
+		"the remaining input should be left spendable");
+	assert_scheduled_since(&wallet, generation).await;
+}
+
+#[tokio::test]
+async fn delegated_participation_is_canceled_when_the_remainder_is_below_dust() {
+	//! A delegated participation that loses an input is re-delegated with the
+	//! inputs it has left. A remainder below the dust limit cannot be
+	//! refreshed on its own, so the participation is canceled.
+
+	let ctx = TestContext::new("bark_sdk/delegated_participation_is_canceled_when_the_remainder_is_below_dust").await;
+	let srv = ctx.captaind("server").cfg(|cfg| {
+		cfg.round_interval = Duration::from_secs(3600);
+	}).funded(btc(10)).create().await;
+	let wallet = ctx.bark_sdk("bark", &srv).funded(sat(1_000_000))
+		.boarded(sat(100_000))
+		.create().await;
+	let sender = ctx.bark_sdk("sender", &srv).funded(sat(1_000_000))
+		.boarded(sat(100_000))
+		.create().await;
+
+	// A board can not go below the server minimum, so the sub-dust input
+	// comes in over arkoor.
+	let address = wallet.new_address().await.unwrap();
+	sender.send_arkoor_payment(&address, VTXO_DUST - sat(1)).await.expect("arkoor send");
+	wallet.sync().await;
+
+	let vtxos = wallet.spendable_vtxos().await.unwrap();
+	let a = vtxos.iter().find(|v| v.vtxo.amount() == sat(100_000))
+		.expect("the boarded input").vtxo.id();
+	let b = vtxos.iter().find(|v| v.vtxo.amount() == VTXO_DUST - sat(1))
+		.expect("the arkoor input").vtxo.id();
+
+	let height = BlockHeight::new(ctx.bitcoind().get_block_count().await as u32 + 10);
+	wallet.refresh_vtxos_scheduled(vec![a, b], height).await.unwrap()
+		.expect("delegated refresh should register");
+
+	// A concurrent operation consumes the big input.
+	let holder = VtxoLockHolder::Action { id: "other-op-test-action".to_string() };
+	wallet.lock_vtxos(vec![a], Some(holder)).await.unwrap();
+	wallet.mark_vtxos_as_spent(vec![a]).await.unwrap();
+
+	// The first sync records the re-delegation, the second carries it out.
+	wallet.sync().await;
+	wallet.sync().await;
+
+	assert!(wallet.pending_round_states().await.unwrap().is_empty(),
+		"a delegated participation whose remainder is below dust should be canceled");
 	assert_eq!(wallet.get_vtxo_by_id(b).await.unwrap().state, VtxoState::Spendable,
 		"the remaining input should be left spendable");
 }
@@ -1029,10 +1341,9 @@ async fn participation_is_canceled_when_the_remainder_cannot_stand_alone() {
 #[tokio::test]
 async fn delegated_participation_is_redelegated_when_input_consumed() {
 	//! When some (but not all) inputs of a pending delegated participation
-	//! get consumed by another operation, syncing it re-delegates the
-	//! remaining inputs under a fresh submission — the server drops a
-	//! pending participation wholesale once one of its inputs is gone —
-	//! keeping the scheduled height.
+	//! get consumed by another operation, syncing drops it and schedules the
+	//! rest again at their own height. The server drops a participation
+	//! wholesale once an input is gone.
 
 	let ctx = TestContext::new("bark_sdk/delegated_participation_is_redelegated_when_input_consumed").await;
 	let srv = ctx.captaind("server").cfg(|cfg| {
@@ -1057,25 +1368,27 @@ async fn delegated_participation_is_redelegated_when_input_consumed() {
 	wallet.lock_vtxos(vec![a], Some(holder)).await.unwrap();
 	wallet.mark_vtxos_as_spent(vec![a]).await.unwrap();
 
-	// Two ticks: the first records the re-delegation, the second carries it
-	// out. The decision is persisted in between so a crash can resume it.
+	// The sync drops the participation and schedules the other input again.
+	let generation = refresh_generation(&wallet);
 	wallet.sync().await;
-	wallet.sync().await;
+	assert_scheduled_since(&wallet, generation).await;
 
-	// The participation was re-delegated with the remaining input and the
-	// same schedule.
 	let pending = wallet.pending_round_states().await.unwrap();
 	assert_eq!(pending.len(), 1);
 	assert_eq!(pending[0].state().flow_kind(), RoundFlowKind::DelegatedPending);
 	let inputs = pending[0].state().participation().inputs.iter()
 		.map(|v| v.id()).collect::<Vec<_>>();
 	assert_eq!(inputs, vec![b], "the re-delegated participation should keep the other input");
+	let expiry = wallet.get_vtxo_by_id(b).await.unwrap().expiry_height();
+	let height = expiry.saturating_sub(BlockDelta::new(12));
 	assert_eq!(pending[0].state().scheduled_height(), Some(height),
-		"the scheduled height should carry over to the resubmission");
+		"the remaining input is rescheduled at its own height");
 
 	// Once the scheduled height is reached, the re-delegated participation
 	// executes.
-	ctx.generate_blocks(10).await;
+	let tip = ctx.bitcoind().get_block_count().await as u32;
+	ctx.generate_blocks(height.to_u32() - tip).await;
+	srv.wait_for_sync_height(height).await;
 	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
 	srv.trigger_round().await;
 	let finished = log_round_finished.recv().wait(secs(30)).await

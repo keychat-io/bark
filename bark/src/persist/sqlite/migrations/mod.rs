@@ -42,6 +42,7 @@ mod m0041_offboard_action_checkpoint;
 mod m0042_vtxo_registered;
 mod m0043_lightning_receive_exit_witness;
 mod m0044_index_vtxo_state;
+mod m0045_board;
 
 use anyhow::Context;
 use log::debug;
@@ -91,6 +92,7 @@ use m0041_offboard_action_checkpoint::Migration0041;
 use m0042_vtxo_registered::Migration0042;
 use m0043_lightning_receive_exit_witness::Migration0043;
 use m0044_index_vtxo_state::Migration0044;
+use m0045_board::Migration0045;
 
 pub struct MigrationContext {}
 
@@ -152,6 +154,7 @@ impl MigrationContext {
 		self.try_migration(conn, &Migration0042{})?;
 		self.try_migration(conn, &Migration0043{})?;
 		self.try_migration(conn, &Migration0044{})?;
+		self.try_migration(conn, &Migration0045{})?;
 
 		Ok(())
 	}
@@ -306,7 +309,7 @@ mod test {
 
 		// Perform the migrations and confirm it took effect
 		migs.do_all_migrations(&mut conn).unwrap();
-		assert_current_version(&conn, 44).unwrap();
+		assert_current_version(&conn, 45).unwrap();
 
 		assert!(table_exists(&conn, "bark_vtxo").unwrap());
 		assert!(table_exists(&conn, "bark_vtxo_state").unwrap());
@@ -327,6 +330,7 @@ mod test {
 		assert!(table_exists(&conn, "bark_wallet_action_checkpoint").unwrap());
 		assert!(table_exists(&conn, "bark_paid_invoice").unwrap());
 		assert!(table_exists(&conn, "bark_settled_lightning_receive").unwrap());
+		assert!(table_exists(&conn, "bark_board").unwrap());
 
 		// The migration can be run multiple times
 		migs.do_all_migrations(&mut conn).unwrap();

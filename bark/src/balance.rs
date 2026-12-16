@@ -65,7 +65,8 @@ pub struct Balance {
 	pub pending_arkoor_send: Amount,
 	/// Sats locked in an offboard whose transaction has not been broadcast
 	/// yet, including any change that comes back. Once the transaction is on
-	/// the network the sats belong to the on-chain wallet.
+	/// the network the sats are no longer counted here: they belong to the
+	/// destination address, which can be in the wallet's own on-chain wallet.
 	pub pending_offboard: Amount,
 }
 
@@ -210,9 +211,15 @@ impl Wallet {
 				WalletActionCheckpoint::Board(a) => {
 					balance.pending_board += held_by(a, &vtxos, &mut counted);
 				},
+				WalletActionCheckpoint::BoardLegacy(a) => {
+					balance.pending_board += held_by(a, &vtxos, &mut counted);
+				},
 				WalletActionCheckpoint::Offboard(a) => {
 					balance.pending_offboard += held_by(a, &vtxos, &mut counted);
 				},
+				// A received VTXO is the wallet's only once the server registers it,
+				// and then it is spendable.
+				WalletActionCheckpoint::ArkoorReceive(_) => {},
 				// A VTXO recovery holds may well be spent until the server says
 				// otherwise, so it is no part of the balance.
 				WalletActionCheckpoint::Recovery(_) => {},

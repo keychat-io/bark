@@ -28,7 +28,7 @@ use ark_testing::{
 	sat, signed_sat,
 };
 use ark_testing::constants::{BOARD_CONFIRMATIONS, ROUND_CONFIRMATIONS};
-use ark_testing::daemon::captaind::{self, ArkClient};
+use ark_testing::daemon::captaind::{self, ArkClient, BoardClient};
 use ark_testing::exit::{complete_exit, progress_exit_until_awaiting_delta};
 use ark_testing::util::BarkVersion;
 
@@ -362,6 +362,17 @@ async fn exit_vtxo() {
 	// We stop the server
 	srv.stop().await.unwrap();
 
+	// An unknown VTXO fails the command before any exit starts
+	let unknown = "0000000000000000000000000000000000000000000000000000000000000000:0";
+	let err = bark.try_run([
+		"exit", "start", "--vtxo", &vtxo.id.to_string(), "--vtxo", unknown, "--vtxo", unknown,
+	]).await.expect_err("starting an exit for an unknown vtxo must fail");
+	assert!(
+		err.to_string().contains(&format!("{}: not found in the wallet", unknown)),
+		"unexpected error: {:#}", err,
+	);
+	assert!(bark.list_exits_no_sync().await.is_empty(), "no exit should have started");
+
 	// Make bark exit and check the balance
 	bark.start_exit_vtxos([vtxo.id]).await;
 	complete_exit(&ctx, &bark).await;
@@ -369,6 +380,9 @@ async fn exit_vtxo() {
 	bark.claim_all_exits(bark.get_onchain_address().await).await;
 	ctx.generate_blocks(1).await;
 	assert_eq!(bark.onchain_balance().await, sat(995_403));
+
+	// Starting an exit for an exited VTXO again is not an error
+	bark.start_exit_vtxos([vtxo.id]).await;
 }
 
 #[tokio::test]
@@ -533,7 +547,7 @@ async fn double_exit_call() {
 	let last_moves = &movements[4..];
 	assert!(
 		vtxos.iter().all(|v| last_moves.iter().any(|m| {
-				let exit_spk = VtxoPolicy::new_pubkey(v.user_pubkey)
+				let exit_spk = VtxoPolicy::new_pubkey(v.user_pubkey.unwrap())
 					.taproot(v.server_pubkey, v.exit_delta, v.expiry_height).script_pubkey();
 				let address = Address::from_script(&exit_spk, Params::REGTEST)
 					.unwrap().to_string();
@@ -563,7 +577,7 @@ async fn double_exit_call() {
 	assert_eq!(*last_move.input_vtxos.first().unwrap(), vtxo.id);
 	assert_eq!(bark1.vtxos().await.len(), 0, "vtxo should be marked as spent");
 
-	let exit_spk = VtxoPolicy::new_pubkey(vtxo.user_pubkey)
+	let exit_spk = VtxoPolicy::new_pubkey(vtxo.user_pubkey.unwrap())
 		.taproot(vtxo.server_pubkey, vtxo.exit_delta, vtxo.expiry_height).script_pubkey();
 	let address = Address::from_script(&exit_spk, Params::REGTEST).unwrap().to_string();
 	assert_eq!(last_move.sent_to[0].destination, PaymentMethod::Bitcoin(address), "movement destination should be exit_spk");
@@ -665,18 +679,18 @@ async fn bark_should_exit_a_pending_board() {
 	struct InvalidSigProxy;
 
 	#[async_trait::async_trait]
-	impl captaind::proxy::ArkRpcProxy for InvalidSigProxy {
-		async fn register_board_vtxo(
+	impl captaind::proxy::BoardRpcProxy for InvalidSigProxy {
+		async fn register_board(
 			&self,
-			_upstream: &mut ArkClient,
-			_req: protos::BoardVtxoRequest,
-		) -> Result<protos::Empty, tonic::Status> {
+			_upstream: &mut BoardClient,
+			_req: protos::board_server::RegisterBoardRequest,
+		) -> Result<protos::board_server::RegisterBoardResponse, tonic::Status> {
 			Err(tonic::Status::invalid_argument("Invalid signature"))
 		}
 	}
 
 	let srv = ctx.captaind("server").create().await;
-	let proxy = srv.start_proxy_no_mailbox(InvalidSigProxy).await;
+	let proxy = srv.proxy().await.board(InvalidSigProxy).start().await;
 	let bark = ctx.bark("bark1", &proxy.address).funded(sat(1_000_000)).create().await;
 	let board_amount = sat(500_000);
 	let res = bark.try_board(board_amount).await;
@@ -768,7 +782,7 @@ async fn bark_should_exit_a_pending_board() {
 	assert_eq!(exit_mvt.sent_to.len(), 1);
 	assert_eq!(exit_mvt.sent_to.first().unwrap(), &MovementDestination {
 		destination: PaymentMethod::Bitcoin({
-			let exit_spk = VtxoPolicy::new_pubkey(board_vtxo.user_pubkey)
+			let exit_spk = VtxoPolicy::new_pubkey(board_vtxo.user_pubkey.unwrap())
 				.taproot(board_vtxo.server_pubkey, board_vtxo.exit_delta, board_vtxo.expiry_height)
 				.script_pubkey();
 			Address::from_script(&exit_spk, Params::REGTEST).unwrap().to_string()

@@ -93,7 +93,7 @@ impl Wallet {
 				continue;
 			}
 			let orphan_stalled = orphan(m, &live)
-				&& u64::try_from(m.time.created_at.timestamp())
+				&& u64::try_from(m.time.created_at.as_second())
 					.ok()
 					.is_some_and(|created| now >= created && now - created >= grace_seconds);
 			if orphan_stalled {
@@ -559,7 +559,7 @@ impl Wallet {
 			// the hint even when this lookup reports a different input scope.
 			checks.insert(
 				hash.to_string(),
-				serde_json::json!(chrono::Utc::now().timestamp()),
+				serde_json::json!(jiff::Timestamp::now().as_second()),
 			);
 			self.inner
 				.movements
@@ -593,7 +593,7 @@ impl Wallet {
 			.min()
 			.unwrap_or(0);
 		let (mut srv, _) = self.require_server().await?;
-		let auth = self.mailbox_authorization(chrono::Local::now() + Duration::from_secs(60));
+		let auth = self.mailbox_authorization(jiff::Timestamp::now() + Duration::from_secs(60));
 		for _ in 0..10 {
 			let page = srv
 				.mailbox_client
@@ -662,7 +662,7 @@ impl Wallet {
 			.into_iter()
 			.flatten()
 			.collect::<HashSet<_>>();
-		let now = chrono::Utc::now().timestamp();
+		let now = jiff::Timestamp::now().as_second();
 		let mut hashes = hashes
 			.into_iter()
 			.map(|hash| {

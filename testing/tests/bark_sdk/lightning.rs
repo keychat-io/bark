@@ -1,11 +1,21 @@
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bitcoin::Amount;
 use futures::StreamExt;
+use tokio::sync::watch;
+use tokio_stream::Stream;
 
-use ark::lightning::{PaymentHash, Preimage};
+use ark::{ProtocolEncoding, Vtxo, VtxoPolicy};
+use ark::lightning::{Invoice, PaymentHash, Preimage};
+use ark::vtxo::Full;
 use bitcoin_ext::BlockDelta;
-use ark_testing::{TestContext, btc, util::{FutureExt, poll_interval}};
+use ark_testing::{TestContext, btc, sat, util::{FutureExt, action_drive_factor, poll_interval, wait_timeout}};
 use ark_testing::balance::assert_balance_consistent;
+use ark_testing::daemon::captaind::{self, ArkClient, MailboxClient};
+use ark_testing::refresh_schedule::{assert_scheduled_since, refresh_generation};
 
 use bark::actions::lightning::pay::LightningSendState;
 use bark::actions::lightning::receive::LightningReceiveState;
@@ -14,6 +24,7 @@ use bark::subsystem::Subsystem;
 use bark::LightningSendOptions;
 use cln_rpc::plugins::hold;
 use server::database::Db;
+use server_rpc::protos;
 use server_rpc::protos::mailbox_server::mailbox_message::Message as MailboxMsg;
 
 /// Wait until the hold plugin holds the payment's HTLCs. The invoice turns
@@ -73,7 +84,9 @@ async fn pay_hold_succeeds() {
 
 	// Initiates the payment; HTLCs are now in flight but the external
 	// node holds them. pay_lightning_invoice returns once the HTLCs are
-	// sent, not once they settle.
+	// sent, not once they settle. The change gets a scheduled refresh,
+	// checked once the payment settles.
+	let generation = refresh_generation(&wallet);
 	wallet.pay_lightning_invoice(invoice, None, false).await
 		.expect("pay_lightning_invoice failed");
 
@@ -125,6 +138,7 @@ async fn pay_hold_succeeds() {
 
 	let balance = assert_balance_consistent(&wallet, false).await;
 	assert_eq!(balance.spendable, board_amount - invoice_amount);
+	assert_scheduled_since(&wallet, generation).await;
 }
 
 #[tokio::test]
@@ -290,6 +304,9 @@ async fn pay_hold_refused() {
 	// leaves the HTLC held forever.
 	wait_for_hold_invoice_accepted(&mut hold_client, payment_hash).await;
 
+	// The VTXOs the revocation restores get a scheduled refresh.
+	let generation = refresh_generation(&wallet);
+
 	// Cancel the hold invoice — the HTLC fails back to the server and
 	// bark revokes the HTLC vtxos, restoring the funds.
 	hold_client.cancel(hold::CancelRequest {
@@ -314,6 +331,7 @@ async fn pay_hold_refused() {
 	let balance = assert_balance_consistent(&wallet, false).await;
 	assert_eq!(balance.spendable, board_amount);
 	assert_eq!(balance.pending_lightning_send, btc(0));
+	assert_scheduled_since(&wallet, generation).await;
 }
 
 /// Any integrator should be able to claim a lightning receive off the raw mailbox stream
@@ -330,7 +348,7 @@ async fn receive_claim_on_mailbox_notification() {
 	srv.wait_for_vtxopool(&ctx).await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|cfg| cfg.daemon_manual_sync = true)
+		.cfg(|cfg| cfg.daemon.manual_sync = true)
 		.create().await;
 
 	lightning.sync().await;
@@ -344,6 +362,7 @@ async fn receive_claim_on_mailbox_notification() {
 	let mut mailbox = wallet.subscribe_mailbox_messages(None).await
 		.expect("subscribing to mailbox stream");
 
+	let generation = refresh_generation(&wallet);
 	let (pay_result, claim_result) = tokio::join!(
 		lightning.external.try_pay_bolt11(invoice.to_string()),
 		async {
@@ -377,6 +396,91 @@ async fn receive_claim_on_mailbox_notification() {
 
 	let balance = assert_balance_consistent(&wallet, false).await;
 	assert_eq!(balance.spendable, invoice_amount);
+
+	// The received VTXOs get a scheduled refresh.
+	assert_scheduled_since(&wallet, generation).await;
+}
+
+/// A chain tip update after the server commits to the grant must not make the
+/// Lightning receive claim fail.
+#[tokio::test]
+async fn receive_claim_succeeds_after_server_commits_to_grant() {
+	let ctx = TestContext::new(
+		"bark_sdk/receive_claim_succeeds_after_server_commits_to_grant",
+	).await;
+
+	let lightning = ctx.new_lightning_setup("lightningd").await;
+	let srv = ctx.captaind("server").lightningd(&lightning.internal)
+		.funded(btc(10)).create().await;
+	srv.wait_for_vtxopool(&ctx).await;
+
+	/// This proxy forwards the first prepare request so the server commits to
+	/// the grant. It then holds the response while the test advances the chain tip.
+	#[derive(Clone)]
+	struct HoldCommittedGrant {
+		held: Arc<AtomicBool>,
+		committed: Arc<tokio::sync::Notify>,
+		release: Arc<tokio::sync::Notify>,
+	}
+
+	#[async_trait::async_trait]
+	impl captaind::proxy::ArkRpcProxy for HoldCommittedGrant {
+		async fn prepare_lightning_receive_claim(
+			&self,
+			upstream: &mut ArkClient,
+			req: protos::PrepareLightningReceiveClaimRequest,
+		) -> Result<protos::PrepareLightningReceiveClaimResponse, tonic::Status> {
+			let response = upstream.prepare_lightning_receive_claim(req).await?.into_inner();
+			if !self.held.swap(true, Ordering::SeqCst) {
+				self.committed.notify_one();
+				self.release.notified().await;
+			}
+			Ok(response)
+		}
+	}
+
+	let committed = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	let proxy = srv.start_proxy_no_mailbox(HoldCommittedGrant {
+		held: Arc::new(AtomicBool::new(false)),
+		committed: committed.clone(),
+		release: release.clone(),
+	}).await;
+
+	let wallet = ctx.bark_sdk("bark", &proxy)
+		.cfg(|cfg| cfg.daemon.manual_sync = true)
+		.create().await;
+
+	lightning.sync().await;
+
+	let invoice_amount = btc(0.5);
+	let invoice = wallet.bolt11_invoice(invoice_amount, None, None).await
+		.expect("create invoice");
+	let payment_hash = PaymentHash::from(&invoice);
+
+	tokio::join!(
+		async {
+			tokio::time::timeout(Duration::from_secs(120),
+				lightning.external.try_pay_bolt11(invoice.to_string()),
+			).await.expect("Lightning payment timed out")
+				.expect("Lightning payment failed");
+		},
+		async {
+			let state = wallet.try_claim_lightning_receive(payment_hash, true).await
+				.expect("claim Lightning receive");
+			assert!(matches!(state, LightningReceiveState::Settled(_)),
+				"receive must settle after the chain tip advances, got {:?}", state);
+		},
+		async {
+			committed.notified().wait_millis(60_000).await;
+			// Keep in sync with LIGHTNING_POST_PREPARE_CLAIM_DELTA.
+			ctx.generate_blocks(2).await;
+			release.notify_one();
+		},
+	);
+
+	let balance = assert_balance_consistent(&wallet, false).await;
+	assert_eq!(balance.spendable, invoice_amount);
 }
 
 /// The cooperative claim and the server's hold settler both settle the hold
@@ -393,7 +497,7 @@ async fn receive_claim_after_hold_invoice_already_settled() {
 	srv.wait_for_vtxopool(&ctx).await;
 
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|cfg| cfg.daemon_manual_sync = true)
+		.cfg(|cfg| cfg.daemon.manual_sync = true)
 		.create().await;
 
 	lightning.sync().await;
@@ -483,4 +587,273 @@ async fn pay_with_retry_for() {
 		).await.expect("db read").expect("payment attempt");
 		assert_eq!(attempt.retry_for, Some(expected));
 	}
+}
+
+/// A mailbox proxy whose subscriptions can be cut and refused on demand,
+/// standing in for a connection that died underneath the wallet.
+#[derive(Clone)]
+struct InterruptibleMailbox {
+	down: watch::Sender<bool>,
+	/// Counts the subscriptions that reached the server.
+	subscriptions: watch::Sender<usize>,
+	/// Counts the subscriptions refused while the mailbox was down.
+	refused: watch::Sender<usize>,
+}
+
+impl InterruptibleMailbox {
+	/// Wait until more than `count` subscriptions reached the server.
+	async fn wait_for_subscriptions_above(&self, count: usize) {
+		self.subscriptions.subscribe().wait_for(|n| *n > count).await
+			.expect("sender is alive");
+	}
+
+	/// Wait until more than `count` subscriptions were refused.
+	async fn wait_for_refused_above(&self, count: usize) {
+		self.refused.subscribe().wait_for(|n| *n > count).await
+			.expect("sender is alive");
+	}
+}
+
+#[async_trait::async_trait]
+impl captaind::proxy::MailboxRpcProxy for InterruptibleMailbox {
+	async fn subscribe_mailbox(
+		&self, upstream: &mut MailboxClient, req: protos::mailbox_server::MailboxRequest,
+	) -> Result<Box<
+		dyn Stream<Item = Result<protos::mailbox_server::MailboxMessage, tonic::Status>> + Unpin + Send + 'static
+	>, tonic::Status> {
+		let mut down = self.down.subscribe();
+		if *down.borrow() {
+			self.refused.send_modify(|n| *n += 1);
+			return Err(tonic::Status::unavailable("mailbox is down"));
+		}
+
+		let stream = upstream.subscribe_mailbox(req).await?.into_inner();
+		self.subscriptions.send_modify(|n| *n += 1);
+		let cut = async move {
+			let _ = down.wait_for(|down| *down).await;
+		};
+		Ok(Box::new(Box::pin(stream.take_until(cut))))
+	}
+}
+
+/// Wait until the spendable balance of `wallet` is `expected`, checking
+/// again on every notification.
+///
+/// A receive stores its VTXOs before it dispatches its movement, so the
+/// notification that comes with a receive finds the balance updated.
+async fn wait_for_spendable(
+	wallet: &bark::Wallet,
+	notifications: &mut bark::NotificationStream,
+	expected: Amount,
+) {
+	loop {
+		let balance = wallet.balance().await.expect("wallet balance");
+		if balance.spendable == expected {
+			break;
+		}
+		notifications.next().await.expect("notification stream ended");
+	}
+}
+
+/// The daemon's mailbox subscription is what notices incoming payments.
+/// When it breaks, the daemon must resubscribe shortly after the mailbox
+/// is back.
+#[tokio::test]
+async fn daemon_recovers_from_broken_mailbox_stream() {
+	let ctx = TestContext::new("bark_sdk/daemon_recovers_from_broken_mailbox_stream").await;
+	let srv = ctx.captaind("server").create().await;
+
+	let mailbox = InterruptibleMailbox {
+		down: watch::channel(false).0,
+		subscriptions: watch::channel(0).0,
+		refused: watch::channel(0).0,
+	};
+	let down = mailbox.down.clone();
+	let proxy = srv.start_proxy_with_mailbox((), mailbox.clone()).await;
+
+	let sender = ctx.bark_sdk("sender", &srv)
+		.boarded(sat(400_000))
+		.create().await;
+	// Long enough that nothing in this test can happen on the sync interval.
+	// Sync passes only run when a new block arrives, which relies on the
+	// ZMQ tip notifications of the bitcoind backend.
+	let sync_interval = Duration::from_secs(24 * 60 * 60);
+	let wallet = ctx.bark_sdk("bark", &proxy)
+		.cfg(move |cfg| cfg.daemon.sync_interval_secs = sync_interval.as_secs())
+		.create().await;
+
+	let mut notifications = wallet.subscribe_notifications();
+
+	// The startup sync reads the mailbox before the daemon subscribes, so
+	// only an observed subscription proves there is a stream to cut. The
+	// periodic sync does not read the mailbox, so only the stream delivers
+	// arkoors from here on.
+	mailbox.wait_for_subscriptions_above(0).wait(wait_timeout()).await;
+	let address = wallet.new_address().await.expect("new address");
+	sender.send_arkoor_payment(&address, sat(100_000)).await.expect("first arkoor send");
+	wait_for_spendable(&wallet, &mut notifications, sat(100_000)).ready().await;
+
+	// Cut the subscription and refuse new ones until the daemon tried again.
+	// The daemon resubscribes within a few reconnect backoff steps once the
+	// mailbox is back, and a payment sent after that arrives right away.
+	let subscriptions = *mailbox.subscriptions.borrow();
+	let refused = *mailbox.refused.borrow();
+	down.send_replace(true);
+	mailbox.wait_for_refused_above(refused).wait(Duration::from_secs(10)).await;
+	down.send_replace(false);
+	mailbox.wait_for_subscriptions_above(subscriptions).wait(Duration::from_secs(10)).await;
+
+	let address = wallet.new_address().await.expect("new address");
+	sender.send_arkoor_payment(&address, sat(50_000)).await.expect("second arkoor send");
+	wait_for_spendable(&wallet, &mut notifications, sat(150_000)).ready().await;
+
+	assert_balance_consistent(&wallet, false).await;
+}
+
+/// Without a mailbox subscription, the daemon's sync passes must still
+/// claim a lightning receive, so the payer is not left waiting on an
+/// incoming-payment notification that never arrives.
+#[tokio::test]
+async fn daemon_claims_lightning_receive_while_mailbox_is_down() {
+	let ctx = TestContext::new("bark_sdk/daemon_claims_lightning_receive_while_mailbox_is_down").await;
+
+	let lightning = ctx.new_lightning_setup("lightningd").await;
+	let srv = ctx.captaind("server").lightningd(&lightning.internal).funded(btc(10)).create().await;
+	srv.wait_for_vtxopool(&ctx).await;
+
+	// The mailbox refuses every subscription for the whole test.
+	let mailbox = InterruptibleMailbox {
+		down: watch::channel(true).0,
+		subscriptions: watch::channel(0).0,
+		refused: watch::channel(0).0,
+	};
+	let proxy = srv.start_proxy_with_mailbox((), mailbox).await;
+
+	// bitcoind notifies the daemon of a new block over ZMQ, so there the
+	// sync interval is long enough that only a new block triggers a sync
+	// pass. The other chain sources have no such notification: the daemon
+	// polls their tip on the sync interval, so the passes run on it.
+	let block_triggered = ctx.electrs.is_none();
+	let sync_interval = if block_triggered {
+		Duration::from_secs(24 * 60 * 60)
+	} else {
+		Duration::from_secs(3)
+	};
+	let wallet = ctx.bark_sdk("bark", &proxy)
+		.cfg(move |cfg| cfg.daemon.sync_interval_secs = sync_interval.as_secs())
+		.create().await;
+	lightning.sync().await;
+
+	let mut notifications = wallet.subscribe_notifications();
+
+	// The payment resolves once the wallet reveals the preimage, which is up
+	// to a sync pass. A pass finds nothing to claim until the server has
+	// registered the HTLCs its node accepted, so a block is mined every few
+	// seconds to trigger more of them where a new block does so.
+	let invoice_amount = sat(200_000);
+	let invoice = wallet.bolt11_invoice(invoice_amount, None, None).await
+		.expect("creating invoice");
+	let payment_hash = PaymentHash::from(&invoice);
+	let claim_deadline = async {
+		lightning.internal.wait_for_hold_invoice_accepted(payment_hash).await;
+		for _ in 0..10 {
+			if block_triggered {
+				ctx.generate_blocks(1).await;
+			}
+			tokio::time::sleep(Duration::from_secs(3)).await;
+		}
+	};
+	tokio::select! {
+		result = lightning.external.try_pay_bolt11(invoice.to_string()) => {
+			result.expect("lightning payment failed");
+		},
+		() = claim_deadline => panic!("lightning receive not claimed after ten sync passes"),
+	}
+	wait_for_spendable(&wallet, &mut notifications, invoice_amount).ready().await;
+
+	assert_balance_consistent(&wallet, false).await;
+}
+
+fn has_htlc_send_vtxo(req: &protos::RegisterVtxoTransactionsRequest) -> bool {
+	req.vtxos.iter().any(|raw| {
+		let vtxo = Vtxo::<Full>::deserialize(raw).expect("decode vtxo");
+		matches!(vtxo.policy(), VtxoPolicy::ServerHtlcSend(_))
+	})
+}
+
+/// Refuses HTLC vtxo registrations while `refuse` is set, and acknowledges
+/// the next `drop_count` ones without forwarding them.
+#[derive(Clone)]
+struct HtlcRegistrationProxy {
+	refuse: Arc<AtomicBool>,
+	drop_count: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl captaind::proxy::ArkRpcProxy for HtlcRegistrationProxy {
+	async fn register_vtxo_transactions(
+		&self, upstream: &mut ArkClient, req: protos::RegisterVtxoTransactionsRequest,
+	) -> Result<protos::Empty, tonic::Status> {
+		if has_htlc_send_vtxo(&req) {
+			if self.refuse.load(Ordering::SeqCst) {
+				return Err(tonic::Status::invalid_argument("proxy: registration refused"));
+			}
+			if self.drop_count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+				return Ok(protos::Empty {});
+			}
+		}
+		Ok(upstream.register_vtxo_transactions(req).await?.into_inner())
+	}
+}
+
+/// A send whose HTLC registration is refused completes once the server accepts
+/// it, and a send whose HTLCs the server never registered is revoked and refunded.
+#[tokio::test]
+async fn pay_survives_failed_htlc_registration() {
+	let ctx = TestContext::new("bark_sdk/pay_survives_failed_htlc_registration").await;
+
+	let lightning = ctx.new_lightning_setup("lightningd").await;
+	let srv = ctx.captaind("server").lightningd(&lightning.internal).funded(btc(10)).create().await;
+	let refuse = Arc::new(AtomicBool::new(false));
+	let drop_count = Arc::new(AtomicUsize::new(0));
+	let proxy = srv.start_proxy_no_mailbox(HtlcRegistrationProxy {
+		refuse: refuse.clone(),
+		drop_count: drop_count.clone(),
+	}).await;
+
+	let board_amount = btc(2);
+	let wallet = ctx.bark_sdk("bark", &proxy)
+		.cfg(|cfg| cfg.daemon.manual_sync = true)
+		.boarded(board_amount)
+		.create().await;
+
+	lightning.sync().await;
+
+	let paid_amount = btc(0.5);
+	let invoice = lightning.external.invoice(Some(paid_amount), "htlc-registration-refused", "pay").await;
+	let invoice = Invoice::from_str(&invoice).expect("parse invoice");
+
+	refuse.store(true, Ordering::SeqCst);
+	wallet.pay_lightning_invoice(invoice.clone(), None, false).await
+		.expect_err("the send must not continue with unregistered HTLCs");
+
+	refuse.store(false, Ordering::SeqCst);
+	let state = wallet.check_lightning_payment(invoice.payment_hash(), true)
+		.wait_millis(30_000).await.expect("check payment");
+	assert!(matches!(state, LightningSendState::Paid(_)), "state: {state:?}");
+
+	let invoice = lightning.external.invoice(Some(btc(0.5)), "htlc-never-registered", "pay").await;
+	let invoice = Invoice::from_str(&invoice).expect("parse invoice");
+
+	drop_count.store(action_drive_factor(), Ordering::SeqCst);
+	wallet.pay_lightning_invoice(invoice.clone(), None, false).await
+		.expect("the refused payment is revoked");
+
+	let state = wallet.check_lightning_payment(invoice.payment_hash(), false).await
+		.expect("check payment");
+	assert_eq!(state, LightningSendState::Unknown);
+
+	let balance = assert_balance_consistent(&wallet, false).await;
+	assert_eq!(balance.spendable, board_amount - paid_amount);
+	assert_eq!(balance.pending_lightning_send, btc(0));
 }

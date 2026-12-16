@@ -1,5 +1,5 @@
-# Keychat fork of upstream Bark 0.9.0 (tag bark-0.9.0):
-#   c84367fecb63dc122125dcb685ab86475698124a
+# Keychat fork of upstream Bark 0.9.1 (tag bark-0.9.1):
+#   712053abb69190c6a6a622ec4a6655ac8be84333
 #
 # Why this patch exists:
 #   This workspace builds the Bark crates needed by keychat-wallet and
@@ -85,7 +85,7 @@ http-body = "1.0.1"
 lazy_static = "=1.5.0"
 env_logger = "0.11.8"
 clap = { version = "4.4.18", features = [ "derive", "env" ] }
-chrono = { version = "0.4", features = [ "serde" ] }
+jiff = { version = "1", default-features = false, features = [ "std" ] }
 serde_json = { version = "1", features = [ "raw_value" ] }
 toml = "1.1.2"
 rmp-serde = "1.3.0"
@@ -114,9 +114,10 @@ tokio = { version = "1.35", default-features = false }
 tokio-util = { version = "0.7.14", default-features = false }
 tokio-stream = { version = "0.1.14", features = [ "sync" ], default-features = false }
 tokio-postgres = "0.7.12"
+bytes = "1"
 bb8 = "0.9.0"
 bb8-postgres = "0.9.0"
-postgres-types = { version = "0.2.9", features = [ "derive", "with-chrono-0_4" ] }
+postgres-types = { version = "0.2.9", features = [ "derive" ] }
 futures = {version = "0.3.30"}
 async-trait = "0.1.83"
 async-stream = "0.3.6"
@@ -130,7 +131,7 @@ bdk_esplora = { version = "0.22.1", features = [ "std", "async-https-rustls", "t
 # crate used by bdk_esplora, first version with submit_package
 esplora-client = { version = "0.12.3", default-features = false, features = ["async", "async-https-rustls", "tokio"] }
 bdk_bitcoind_rpc = { version = "0.22.0" }
-bitcoind-async-client = { version = "0.15.0", features = [ "raw_rpc" ] }
+bitcoind-async-client = { version = "0.16.1", features = [ "raw_rpc" ] }
 # tracing and monitoring
 opentelemetry = "0.30.0"
 opentelemetry_sdk = { version = "0.30.0", features = [ "trace", "rt-tokio" ] }

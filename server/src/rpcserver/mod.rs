@@ -9,7 +9,9 @@
 
 pub mod admin;
 pub mod ark;
+pub mod board;
 pub mod intman;
+pub mod internal;
 pub mod mailbox;
 mod middleware;
 mod convert;
@@ -35,7 +37,7 @@ pub const MIN_PROTOCOL_VERSION: u64 = pver::PROTOCOL_VERSION_PPM_FEE_TOTAL;
 /// The maximum protocol version supported by the server.
 ///
 /// For info on protocol versions, see [server_rpc::pver] module documentation.
-pub const MAX_PROTOCOL_VERSION: u64 = pver::PROTOCOL_VERSION_HASHLOCK_CLAUSES;
+pub const MAX_PROTOCOL_VERSION: u64 = pver::PROTOCOL_VERSION_SCRIPT_ARKOOR;
 
 /// Default maximum number of remotely-reset HTTP/2 streams that may sit in a
 /// connection's accept queue before h2 closes the connection.
@@ -218,6 +220,19 @@ impl ReceiverExt for oneshot::Receiver<anyhow::Error> {
 			Err(e).to_status()?;
 		}
 
+		Ok(())
+	}
+}
+
+impl crate::Server {
+	/// Refuse a client pubkey that is the server pubkey.
+	///
+	/// No flow needs it, and a client using the server's key could make the
+	/// server sign or verify under key sets it never expects.
+	fn refuse_server_pubkey(&self, pubkey: bitcoin::secp256k1::PublicKey) -> Result<(), tonic::Status> {
+		if pubkey == self.server_pubkey {
+			macros::badarg!("the server pubkey can't be used as a client pubkey");
+		}
 		Ok(())
 	}
 }

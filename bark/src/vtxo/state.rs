@@ -8,10 +8,10 @@
 //! - taken on-chain via a unilateral exit: [VtxoStateKind::Exited]. Distinct from
 //!   [VtxoStateKind::Spent] so callers can tell whether a VTXO disappeared from the
 //!   wallet because the user forfeited it (round, send) or because the user moved
-//!   it onchain. The server refuses VTXOs once every exit transaction for a VTXO has
-//!   been broadcast, even before the corresponding on-chain UTXO has been claimed, so
-//!   the VTXO will enter [VtxoStateKind::Exited] as soon as we expect a VTXO to become
-//!   unusable offchain.
+//!   it onchain. The VTXO enters [VtxoStateKind::Exited] once every exit transaction
+//!   for it has confirmed, even before the corresponding on-chain UTXO has been
+//!   claimed: from then on the server refuses the VTXO. Until then the VTXO keeps
+//!   its state, and an exit whose transactions are only broadcast changes nothing.
 //!
 //! Two layers of state are provided:
 //! - [VtxoStateKind]: a compact, serialization-friendly discriminator intended for storage, logs,
@@ -35,29 +35,26 @@ use crate::movement::MovementId;
 
 /// What kind of entity holds a [VtxoState::Locked] reservation.
 ///
-/// The wallet's invariant is "every vtxo lock is owned by exactly one
-/// operation." For subsystems modelled as a [crate::actions::WalletAction] (today: the
-/// lightning send), that's an `Action(id)`. For subsystems that still
-/// run pre-action machinery (round, offboard, board, lightning receive)
-/// the holder is the operation's movement, captured as
-/// `Movement(MovementId)`. As those subsystems get converted to actions,
-/// new variants land here and the migration from `Movement` happens
-/// per-subsystem.
+/// Every vtxo lock is owned by exactly one operation. New code locks with
+/// `Action`. Rounds and boards still lock with `Movement`, and wallets
+/// created by older versions have `Movement` locks stored in their database.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum VtxoLockHolder {
 	/// A [crate::actions::WalletAction] checkpointed in `bark_wallet_action_checkpoint`.
 	Action { id: WalletActionId },
-	/// A pre-action subsystem (round, offboard, board, lightning
-	/// receive). The movement is used as a stable handle.
+	/// The movement of the operation that holds the lock.
+	#[deprecated(note = "lock vtxos with an Action holder")]
 	Movement { id: MovementId },
 	/// A validated epoch recovery body awaiting independently trusted status.
 	EpochRecovery,
 }
 
+/// Retain the owner representation used by persisted legacy boards and rounds.
+#[allow(deprecated)]
 impl From<MovementId> for VtxoLockHolder {
 	fn from(id: MovementId) -> Self {
-		VtxoLockHolder::Movement { id }
+		Self::Movement { id }
 	}
 }
 

@@ -24,7 +24,10 @@ use bitcoin_ext::{BlockDelta, BlockHeight, TaprootSpendInfoExt};
 use crate::error::IncorrectSigningKeyError;
 use crate::{musig, scripts, SECP};
 use crate::tree::signed::cosign_taproot;
-use crate::vtxo::{self, Full, Vtxo, VtxoId, VtxoPolicy, ServerVtxo, ServerVtxoPolicy, GenesisItem, GenesisTransition};
+use crate::vtxo::{
+	self, Full, GenesisItem, GenesisTransition, NoUserPubkeyError, ServerVtxo, ServerVtxoPolicy, Vtxo,
+	VtxoId, VtxoPolicy,
+};
 use crate::vtxo::policy::{check_block_delta, check_block_height, PolicyError};
 
 use self::state::BuilderState;
@@ -93,6 +96,8 @@ pub enum BoardFundingError {
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum BoardFromVtxoError {
+	#[error(transparent)]
+	NoUserPubkey(#[from] NoUserPubkeyError),
 	#[error("funding txid mismatch: expected {expected}, got {got}")]
 	FundingTxMismatch {
 		expected: Txid,
@@ -118,6 +123,10 @@ pub enum BoardFromVtxoError {
 		got: Option<TxOut>,
 	},
 }
+
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+#[error("the board user pubkey is the server pubkey")]
+pub struct UserKeyIsServerKey;
 
 /// Partial signature the server responds to a board request.
 #[derive(Debug)]
@@ -343,12 +352,18 @@ impl BoardBuilder<state::ServerCanCosign> {
 		fee: Amount,
 		utxo: OutPoint,
 		user_pub_nonce: musig::PublicNonce,
-	) -> BoardBuilder<state::ServerCanCosign> {
+	) -> Result<BoardBuilder<state::ServerCanCosign>, UserKeyIsServerKey> {
+		// The server would sign for musig(S, S), a key set it never expects
+		// to sign for.
+		if user_pubkey == server_pubkey {
+			return Err(UserKeyIsServerKey);
+		}
+
 		let exit_data = compute_exit_data(
 			user_pubkey, server_pubkey, expiry_height, exit_delta, amount, fee, utxo,
 		);
 
-		BoardBuilder {
+		Ok(BoardBuilder {
 			user_pubkey, expiry_height, server_pubkey, exit_delta,
 			amount: Some(amount),
 			fee: Some(fee),
@@ -358,7 +373,7 @@ impl BoardBuilder<state::ServerCanCosign> {
 			exit_data: Some(exit_data),
 			signed_vtxo: None,
 			_state: PhantomData,
-		}
+		})
 	}
 
 	/// Returns the txid of the exit transaction.
@@ -418,9 +433,10 @@ impl BoardBuilder<state::ServerCanBuildVtxos> {
 			});
 		}
 
+		let user_pubkey = vtxo.user_pubkey().ok_or(NoUserPubkeyError)?;
 		let fee = vtxo.genesis.items.first().unwrap().fee_amount;
 		let exit_data = compute_exit_data(
-			vtxo.user_pubkey(),
+			user_pubkey,
 			server_pubkey,
 			vtxo.expiry_height,
 			vtxo.exit_delta,
@@ -458,7 +474,7 @@ impl BoardBuilder<state::ServerCanBuildVtxos> {
 			user_sec_nonce: None,
 			amount: Some(vtxo.amount() + fee),
 			fee: Some(fee),
-			user_pubkey: vtxo.user_pubkey(),
+			user_pubkey: user_pubkey,
 			server_pubkey,
 			expiry_height: vtxo.expiry_height,
 			exit_delta: vtxo.exit_delta,
@@ -645,7 +661,7 @@ mod test {
 		let cosign = {
 			let server_builder = BoardBuilder::new_for_cosign(
 				builder.user_pubkey, expiry, server_pubkey, exit_delta, amount, fee, utxo, *builder.user_pub_nonce(),
-			);
+			).unwrap();
 			server_builder.server_cosign(&server_key)
 		};
 
@@ -656,6 +672,20 @@ mod test {
 		encoding_roundtrip(&vtxo);
 
 		vtxo.validate(&funding_tx).unwrap();
+	}
+
+	#[test]
+	fn new_for_cosign_refuses_the_server_key_as_user_key() {
+		let server_key = Keypair::from_str("1fb316e653eec61de11c6b794636d230379509389215df1ceb520b65313e5426").unwrap();
+		let user_key = Keypair::from_str("5255d132d6ec7d4fc2a41c8f0018bb14343489ddd0344025cc60c7aa2b3fda6a").unwrap();
+		let (_, user_pub_nonce) = musig::nonce_pair(&user_key);
+
+		let result = BoardBuilder::new_for_cosign(
+			server_key.public_key(), BlockHeight::new(100_000), server_key.public_key(),
+			BlockDelta::new(24), Amount::ONE_BTC, Amount::ONE_SAT,
+			OutPoint::new(Txid::all_zeros(), 0), user_pub_nonce,
+		);
+		assert_eq!(result.err(), Some(UserKeyIsServerKey));
 	}
 
 	/// Helper to create a valid vtxo and funding tx for testing new_from_vtxo
@@ -706,7 +736,7 @@ mod test {
 		let cosign = {
 			let server_builder = BoardBuilder::new_for_cosign(
 				builder.user_pubkey, expiry, server_pubkey, exit_delta, amount, fee, utxo, *builder.user_pub_nonce(),
-			);
+			).unwrap();
 			server_builder.server_cosign(&server_key)
 		};
 

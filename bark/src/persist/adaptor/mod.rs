@@ -56,7 +56,6 @@ use bitcoin::hashes::Hash;
 use bdk_core::Merge;
 #[cfg(feature = "onchain-bdk")]
 use bdk_wallet::ChangeSet;
-use chrono::{DateTime, Local};
 use lightning_invoice::Bolt11Invoice;
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -73,7 +72,7 @@ use crate::movement::update::MovementUpdate;
 use crate::persist::BarkPersister;
 use crate::persist::models::{
 	PaidInvoice, RoundStateId, SerdeExitChildTx, SerdeRoundState, SerdeVtxo, SerdeVtxoKey,
-	SettledLightningReceive, StoredExit, StoredRoundState, Unlocked, wallet_vtxo_from_full,
+	SettledLightningReceive, StoredBoard, StoredExit, StoredRoundState, Unlocked, wallet_vtxo_from_full,
 };
 use crate::round::RoundState;
 use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind};
@@ -114,9 +113,11 @@ pub mod partition {
 	/// Permanent record of every settled incoming lightning receive,
 	/// keyed by payment hash.
 	pub const SETTLED_LIGHTNING_RECEIVE: u8 = 16;
-	/// An index from [WalletActionId] to the movement that action owns, so a
+	/// An index from [WalletActionId](crate::actions::WalletActionId) to the movement that action owns, so a
 	/// re-driven action step reuses its movement instead of duplicating it.
 	pub const MOVEMENT_ACTION: u8 = 17;
+	/// Boards of the board service, keyed by [WalletActionId].
+	pub const BOARD: u8 = 18;
 
 	pub const LAST_IDS: u8 = u8::MAX;
 }
@@ -533,7 +534,7 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 		&self,
 		status: MovementStatus,
 		subsystem: &MovementSubsystem,
-		time: DateTime<Local>,
+		time: jiff::Timestamp,
 		action_id: Option<&str>,
 	) -> anyhow::Result<MovementId> {
 		let mut lock = self.inner.write().await;
@@ -566,7 +567,7 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 	async fn get_or_create_movement_for_action(
 		&self,
 		subsystem: &MovementSubsystem,
-		time: DateTime<Local>,
+		time: jiff::Timestamp,
 		action_id: &str,
 		update: MovementUpdate,
 	) -> anyhow::Result<(MovementId, bool)> {
@@ -1082,6 +1083,23 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 		Ok(())
 	}
 
+	async fn store_board(&self, board: &StoredBoard) -> anyhow::Result<()> {
+		let key = board.action_id.as_bytes();
+		let mut lock = self.inner.write().await;
+		if lock.get(partition::BOARD, key).await?.is_some() {
+			return Ok(());
+		}
+		let record = Record::from_data(partition::BOARD, key, None, board)?;
+		lock.put(record).await
+	}
+
+	async fn get_board(&self, action_id: &WalletActionId) -> anyhow::Result<Option<StoredBoard>> {
+		match self.inner.read().await.get(partition::BOARD, action_id.as_bytes()).await? {
+			Some(record) => Ok(Some(record.to_data()?)),
+			None => Ok(None),
+		}
+	}
+
 	async fn record_paid_invoice(
 		&self,
 		payment_hash: PaymentHash,
@@ -1096,7 +1114,7 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 		let paid = PaidInvoice {
 			payment_hash,
 			preimage,
-			paid_at: chrono::Local::now(),
+			paid_at: jiff::Timestamp::now(),
 		};
 		let record = Record::from_data(partition::PAID_INVOICE, &key, None, &paid)?;
 		lock.put(record).await
@@ -1132,7 +1150,7 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 			preimage,
 			invoice: invoice.clone(),
 			amount,
-			settled_at: chrono::Local::now(),
+			settled_at: jiff::Timestamp::now(),
 		};
 		let record = Record::from_data(partition::SETTLED_LIGHTNING_RECEIVE, &key, None, &settled)?;
 		lock.put(record).await

@@ -1,7 +1,7 @@
 # Keychat Bark fork
 
-The Wallet crates come from upstream `bark-0.9.0`, commit
-`c84367fecb63dc122125dcb685ab86475698124a`. Keychat builds with the native
+The Wallet crates come from upstream `bark-0.9.1`, commit
+`712053abb69190c6a6a622ec4a6655ac8be84333`. Keychat builds with the native
 wallet features and leaves Nostr Wallet Connect disabled.
 
 Keychat retains SQLCipher (`raw:`/`pw:` keys, using the shared published
@@ -20,8 +20,9 @@ so atomic scheduled checkpoints remain authoritative.
 Old optional Lightning revocation keys remain readable. Frozen actual patched
 0.7 SQLCipher/checkpoint fixtures live in `bark/tests/fixtures/bark-0.7.0`.
 
-Keychat retains its credential migration at schema 43. The Bark 0.9 VTXO index
-and view migration runs at schema 44. Keep a quiesced pre-upgrade backup for
+Keychat retains Lightning receive exit witnesses at schema 43. The Bark 0.9 VTXO index
+and view migration runs at schema 44. Schema 45 adds the board cosign table
+while keeping legacy boards readable. Keep a quiesced pre-upgrade backup for
 rollback. Remove a local patch only once its current contract has equivalent
 upstream behavior and direct regression coverage.
 
@@ -119,7 +120,7 @@ For more info, see the [`BUILDING.md`](BUILDING.md) file.
 
 Most of our crates do not yet specify a MSRV, but we will commit to one once we make an official release.
 
-The `ark-lib` crate (and by extension the `bark-bitcoin-ext` crate) have a MSRV of v1.74.0.
+The `ark-lib` crate (and by extension the `bark-bitcoin-ext` crate) have a MSRV of v1.85.0.
 
 ## Contributing
 

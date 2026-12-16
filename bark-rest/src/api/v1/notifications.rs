@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, Request, State, WebSocketUpgrade};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{debug_handler, Json, Router};
-use chrono::{DateTime, Utc};
 use bitcoin::hashes::hex::DisplayHex;
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
@@ -28,7 +28,7 @@ const WEBSOCKET_TICKET_EXPIRATION_MINUTES: u64 = 10;
 ///
 /// A ticket is valid only if it was created after this bound. The ticket purge
 /// and the handshake must both use this function so they cannot drift apart.
-fn websocket_ticket_expiration_bound(now: DateTime<Utc>) -> DateTime<Utc> {
+fn websocket_ticket_expiration_bound(now: jiff::Timestamp) -> jiff::Timestamp {
 	now - Duration::from_secs(WEBSOCKET_TICKET_EXPIRATION_MINUTES * 60)
 }
 
@@ -74,12 +74,11 @@ pub fn router() -> Router<Arc<ServerState>> {
 	description = "Creates a single-use ticket that authenticates a websocket connection \
 		at `ws://<host>/api/v1/notifications/ws?ticket=<ticket>`. The ticket must be \
 		used within 10 minutes of creation; the resulting websocket connection is \
-		long-lived. The handshake answers 401 for an unknown, already used or \
-		expired ticket, and 422 when no wallet is loaded. The ticket is consumed \
-		in all of these cases.",
+		long-lived. The handshake answers 401 for a missing, unknown, already used \
+		or expired ticket, and 422 when no wallet is loaded. A ticket that was \
+		sent is consumed in all of these cases.",
 	responses(
-		(status = 200, description = "Returns the websocket ticket. Valid to open a websocket connection in the next 10 minutes.", body = String),
-		(status = 401, description = "Unauthorized", body = String)
+		(status = 200, description = "Returns the websocket ticket. Valid to open a websocket connection in the next 10 minutes.", body = String)
 	),
 	tag = "notifications"
 )]
@@ -92,7 +91,7 @@ pub async fn websocket_ticket(
 
 	let mut write_lock = state.websocket_tickets.write().await;
 
-	let req_time = Utc::now();
+	let req_time = jiff::Timestamp::now();
 
 	// Remove all expired tickets. This is housekeeping only: the handshake
 	// checks the expiration of each ticket it consumes.
@@ -130,7 +129,7 @@ async fn consume_websocket_ticket(state: &ServerState, ticket: &str) -> HandlerR
 		None => unauthorized!("Invalid websocket ticket"),
 	};
 
-	if created_at <= websocket_ticket_expiration_bound(Utc::now()) {
+	if created_at <= websocket_ticket_expiration_bound(jiff::Timestamp::now()) {
 		log::debug!("Rejecting expired websocket ticket created at {}", created_at);
 		unauthorized!("Expired websocket ticket");
 	}
@@ -141,8 +140,13 @@ async fn consume_websocket_ticket(state: &ServerState, ticket: &str) -> HandlerR
 async fn websocket_handshake(
 	ws: WebSocketUpgrade,
 	State(state): State<Arc<ServerState>>,
-	Query(params): Query<HandshakeParams>,
+	params: Result<Query<HandshakeParams>, QueryRejection>,
 ) -> HandlerResult<Response<Body>> {
+	// The ticket is the credential, so a request without one is unauthorized.
+	let Ok(Query(params)) = params else {
+		unauthorized!("Missing websocket ticket");
+	};
+
 	consume_websocket_ticket(&state, &params.ticket).await?;
 
 	// Check for a wallet before the upgrade, so the client gets an HTTP error
@@ -210,7 +214,8 @@ async fn handle_socket(socket: WebSocket, wallet: Wallet) {
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct WaitNotificationQuery {
 	/// The timestamp to start waiting for notifications from. Defaults to now.
-	pub since: Option<DateTime<Utc>>,
+	#[schema(value_type = Option<String>, format = DateTime)]
+	pub since: Option<jiff::Timestamp>,
 }
 
 /// Response payload for the long-poll `wait` endpoint.
@@ -221,7 +226,8 @@ pub struct WaitNotificationResponse {
 	/// in ascending order.
 	pub notifications: Vec<WalletNotification>,
 	/// The timestamp of the last notification pushed to the client.
-	pub last_pushed_at: Option<DateTime<Utc>>,
+	#[schema(value_type = Option<String>, format = DateTime)]
+	pub last_pushed_at: Option<jiff::Timestamp>,
 }
 
 #[utoipa::path(
@@ -229,9 +235,9 @@ pub struct WaitNotificationResponse {
 	path = "/wait",
 	summary = "Long-poll for wallet notifications",
 	params(
-		("since" = Option<DateTime<Utc>>, Query,
+		("since" = Option<String>, Query, format = DateTime,
 			description = "The timestamp to start waiting for notifications from. \
-				If not provided, returns all notifications in the buffer."),
+				Defaults to now."),
 	),
 	responses(
 		(status = 200, description = "Returns notifications received during the \
@@ -241,8 +247,8 @@ pub struct WaitNotificationResponse {
 		(status = 500, description = "Internal server error", body = error::InternalServerError),
 	),
 	description = "Long-polls for wallet notifications. Returns all notifications \
-		received since the given timestamp. If no timestamp is provided, returns all \
-		notifications in the buffer. Returned notifications are sorted by timestamp \
+		received since the given timestamp, or since the request arrived if no \
+		timestamp is provided. Returned notifications are sorted by timestamp \
 		in ascending order.",
 	tag = "notifications",
 )]
@@ -255,15 +261,16 @@ pub async fn wait_notification(
 	authenticate_request(&state, &req)?;
 
 	let notif_mngr = state.require_notifications()?;
+	let since = query.since.unwrap_or_else(jiff::Timestamp::now);
 
 	tokio::select! {
 		_ = tokio::time::sleep(Duration::from_secs(NOTIFICATION_WAIT_REQUEST_TIMEOUT_SECONDS)) => {
 			return Ok(Json(WaitNotificationResponse {
 				notifications: Vec::new(),
-				last_pushed_at: query.since,
+				last_pushed_at: Some(since),
 			}));
 		}
-		notif_handle = notif_mngr.wait_notifications(query.since) => {
+		notif_handle = notif_mngr.wait_notifications(since) => {
 			if let Some((last_pushed_at, notifications)) = notif_handle {
 				let notifications = notifications
 					.into_iter()
@@ -295,14 +302,14 @@ mod tests {
 		ServerState::builder().build(CancellationToken::new())
 	}
 
-	async fn insert_ticket(state: &ServerState, ticket: &str, created_at: DateTime<Utc>) {
+	async fn insert_ticket(state: &ServerState, ticket: &str, created_at: jiff::Timestamp) {
 		state.websocket_tickets.write().await.insert(ticket.to_string(), created_at);
 	}
 
 	#[tokio::test]
 	async fn websocket_ticket_is_single_use() {
 		let state = make_state();
-		insert_ticket(&state, "fresh", Utc::now()).await;
+		insert_ticket(&state, "fresh", jiff::Timestamp::now()).await;
 
 		assert!(consume_websocket_ticket(&state, "fresh").await.is_ok(),
 			"a fresh ticket must be accepted");
@@ -324,14 +331,14 @@ mod tests {
 
 	#[test]
 	fn websocket_ticket_expires_after_ten_minutes() {
-		let now = Utc::now();
+		let now = jiff::Timestamp::now();
 		assert_eq!(websocket_ticket_expiration_bound(now), now - Duration::from_secs(600));
 	}
 
 	#[tokio::test]
 	async fn websocket_ticket_accepts_unexpired() {
 		let state = make_state();
-		let created_at = websocket_ticket_expiration_bound(Utc::now()) + Duration::from_secs(30);
+		let created_at = websocket_ticket_expiration_bound(jiff::Timestamp::now()) + Duration::from_secs(30);
 		insert_ticket(&state, "aging", created_at).await;
 
 		assert!(consume_websocket_ticket(&state, "aging").await.is_ok(),
@@ -345,7 +352,7 @@ mod tests {
 		let state = make_state();
 		// Back-dated one second past the bound, so the ticket stays expired
 		// even if the wall clock steps back before the handshake checks it.
-		let created_at = websocket_ticket_expiration_bound(Utc::now()) - Duration::from_secs(1);
+		let created_at = websocket_ticket_expiration_bound(jiff::Timestamp::now()) - Duration::from_secs(1);
 		insert_ticket(&state, "stale", created_at).await;
 
 		assert!(matches!(

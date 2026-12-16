@@ -82,8 +82,10 @@
 //!
 //! 	// Create a sqlite database
 //! 	let datadir = PathBuf::from("./bark");
+//! 	tokio::fs::create_dir_all(&datadir).await.unwrap();
 //!
-//! 	// Generate and seed and store it somewhere
+//! 	// Generate a mnemonic and store it somewhere. To open the wallet
+//! 	// again, read it back as in the next example.
 //! 	let mnemonic = bip39::Mnemonic::generate(12).expect("12 is valid");
 //! 	tokio::fs::write(datadir.join(MNEMONIC_FILE), mnemonic.to_string().as_bytes()).await.unwrap();
 //! 	let seed = WalletSeed::new_from_mnemonic(network, &mnemonic);
@@ -441,6 +443,7 @@ pub mod nwc;
 pub mod onchain;
 pub mod payment_request;
 pub mod persist;
+pub mod refresh;
 pub mod round;
 pub mod subsystem;
 pub mod vtxo;
@@ -460,10 +463,11 @@ mod import;
 mod lightning;
 pub use lightning::LightningQuoteChanged;
 mod mailbox;
+mod money_badger;
 mod notification;
 mod offboard;
 #[cfg(feature = "socks5-proxy")]
-mod proxy;
+pub mod proxy;
 mod recovery;
 mod psbtext;
 mod utils;
@@ -474,24 +478,26 @@ pub use self::payment_request::{
 	AvailablePaymentMethod, PaymentInitOutput, PaymentMethodParsingError, PaymentRequest,
 };
 pub use self::config::{
-	BarkNetwork, Config, DEFAULT_VTXO_KEY_GAP_LIMIT, MAX_VTXO_KEY_GAP_LIMIT,
+	AutoRefreshStrategy, BarkNetwork, Config, DaemonConfig, DEFAULT_VTXO_KEY_GAP_LIMIT,
+	MAX_VTXO_KEY_GAP_LIMIT,
 };
 pub use self::daemon::{tip_watcher, DaemonHandle};
 pub use self::fees::FeeEstimate;
 pub use self::actions::offboard::OffboardQuoteChanged;
-pub use self::actions::board::{BoardExitAssessment, BoardExitCandidate, BoardExitTerms, BoardRegistrationFailure};
+pub use self::actions::board_legacy::{BoardExitAssessment, BoardExitCandidate, BoardExitTerms, BoardRegistrationFailure};
 pub use self::lightning::{Bolt11InvoiceBuilder, LightningSendOptions};
 pub use self::lightning::{
 	LightningRecovery, LightningRecoveryDirection, LightningRecoveryQuoteChanged, LightningRecoveryStatus,
 };
 pub use self::import::{ImportVtxoArgs, ImportVtxoError};
 pub use self::notification::{WalletNotification, NotificationStream};
-pub use self::board::{BoardBuilder, BoardFundingAddress};
+pub use self::board::{BoardBuilder, BoardFundingSession, BoardProtection};
 pub use self::offboard::OffboardResult;
 pub use self::recovery::{
 	EpochRecoveryProbe, MAX_RECOVERY_ATTEMPTS, RecoveryEndpoint, RecoveryKeyEvidence,
 	RecoveryReport, RecoveryReportEntry, RecoveryStatus,
 };
+pub use self::utils::url_with_default_https_scheme;
 pub use self::vtxo::WalletVtxo;
 
 use std::borrow::Cow;
@@ -533,11 +539,13 @@ use crate::persist::BarkPersister;
 use crate::persist::models::{RoundStateId, StoredRoundState, Unlocked};
 #[cfg(feature = "socks5-proxy")]
 use crate::proxy::proxy_for_url;
-use crate::round::{RoundParticipation, RoundSecretNonces, RoundStatus};
+use crate::refresh::{MaintenanceRefresh, RefreshManager};
+use crate::vtxo::RefreshStrategy;
+use crate::round::{RoundFlowKind, RoundParticipation, RoundSecretNonces, RoundStatus};
 use crate::subsystem::{RoundMovement, Subsystem};
 use crate::utils::rejected_vtxos_from_error;
-use crate::vtxo::{FilterVtxos, RefreshStrategy, VtxoFilter, VtxoStateKind, VtxoValidationError};
-use crate::vtxo::selection::{InputSelection, SelectedFeeInfos};
+use crate::vtxo::{FilterVtxos, VtxoStateKind, VtxoValidationError};
+use crate::vtxo::selection::{must_refresh_height, within_refresh_expiry_window, InputSelection, SelectedFeeInfos};
 
 #[cfg(all(feature = "wasm-web", feature = "socks5-proxy"))]
 compile_error!("features `wasm-web` does not support feature `socks5-proxy");
@@ -817,8 +825,10 @@ pub struct WalletProperties {
 /// Struct representing an extended private key derived from a
 /// wallet's seed, used to derive child VTXO keypairs
 ///
-/// The VTXO seed is derived by applying a hardened derivation
-/// step at index 350 from the wallet's seed.
+/// The master key is derived by applying a hardened derivation
+/// step at index 350 from the wallet's seed (`m/350'`). The VTXO
+/// seed is derived by applying a hardened derivation step at
+/// index 0 from the master key (`m/350'/0'`).
 pub struct WalletSeed {
 	master: bip32::Xpriv,
 	vtxo: bip32::Xpriv,
@@ -882,7 +892,11 @@ pub struct OpenWalletArgs {
 	pub cold_read_stop: Option<tokio::sync::watch::Receiver<bool>>,
 	/// Whether to run the background daemon
 	///
-	/// When disabled, you must manually call `Wallet::sync` to sync the wallet.
+	/// The daemon syncs the wallet, refreshes VTXOs that are close to expiry,
+	/// and progresses emergency exits. When disabled, nothing does this in the
+	/// background. [Wallet::sync] alone does not refresh VTXOs: call
+	/// [Wallet::maintenance] regularly so that VTXOs do not expire, and call
+	/// [Wallet::progress_exits] while an emergency exit is in progress.
 	///
 	/// Default: true
 	pub run_daemon: bool,
@@ -928,7 +942,8 @@ pub struct OpenWalletArgs {
 
 	/// Whether to skip recovering VTXOs from the recovery mailbox.
 	///
-	/// When false (the default), recovery runs on wallet open.
+	/// When false (the default), recovery runs when the wallet is created.
+	/// Opening an existing wallet does not start a new recovery.
 	///
 	/// Default: false
 	pub skip_recovery: bool,
@@ -1001,8 +1016,9 @@ struct WalletInner {
 	/// Lazily initialised on first use via [`Wallet::require_server`]. A
 	/// [`OnceCell`] is the right primitive here: concurrent callers on a
 	/// cold cell all await the same in-flight `connect_to_server` future
-	/// instead of each opening a fresh gRPC channel.
-	server: tokio::sync::OnceCell<ServerConnection>,
+	/// instead of each opening a fresh gRPC channel. The cell itself is
+	/// swapped out by [`Wallet::reconnect_server`].
+	server: parking_lot::RwLock<Arc<tokio::sync::OnceCell<ServerConnection>>>,
 
 	/// Onchain wallet used for boarding, exit fee-bumping, and onchain syncing.
 	///
@@ -1014,6 +1030,10 @@ struct WalletInner {
 	/// A handle to the currently running daemon, if any.
 	daemon: parking_lot::Mutex<Option<DaemonHandle>>,
 	hark_lifecycle: Arc<hark_lifecycle::HarkLifecycle>,
+
+	/// Held for the whole of [Wallet::stop_daemon_wait], so a call that overlaps
+	/// another waits for that stop to finish.
+	stop_wait: tokio::sync::Mutex<()>,
 
 	/// The last chain tip at which we scanned spendable VTXOs for on-chain (force) exits.
 	/// The scan is skipped while the tip is unchanged, since a VTXO's on-chain status can
@@ -1028,6 +1048,10 @@ struct WalletInner {
 	/// recovery action drops its checkpoint when it is done, so this is where the
 	/// final report is read from.
 	finished_recovery: parking_lot::Mutex<Option<RecoveryReport>>,
+
+	/// Whether the scheduled delegated refreshes need a flush.
+	/// See [`crate::refresh`].
+	refresh: RefreshManager,
 }
 
 /// The central entry point for using this library as an Ark wallet.
@@ -1059,16 +1083,23 @@ struct WalletInner {
 ///     - [Wallet::vtxos],
 ///     - [Wallet::vtxos_with],
 ///     - [Wallet::refresh_vtxos]
-///   - syncing with the Ark server, unilateral exits and performing general maintenance
-///     - [Wallet::maintenance]: Syncs everything offchain-related and refreshes VTXOs where
+///   - syncing with the Ark server, emergency exits and performing general maintenance
+///     - [Wallet::maintenance]: Syncs everything off-chain and refreshes VTXOs where
 ///       necessary,
-///     - [Wallet::maintenance_refresh]: Refreshes VTXOs where necessary without syncing anything,
-///     - [Wallet::sync]: Syncs network fee-rates, ark rounds and arkoor payments,
-///     - [Wallet::sync_exits]: Updates the status of unilateral exits,
-///     - [Wallet::sync_pending_lightning_send_vtxos]: Updates the status of pending lightning payments,
-///     - [Wallet::try_claim_all_lightning_receives]: Wait for payment receipt of all open invoices, then claim them,
-///     - [Wallet::sync_pending_boards]: Registers boards which are available for use
-///       in offchain payments
+///     - [Wallet::maintenance_refresh]: Refreshes VTXOs where necessary without syncing
+///       anything, as [Config::auto_refresh_strategy] says,
+///     - [Wallet::sync]: Syncs feerates, the mailbox, rounds, boards, offboards, arkoor sends,
+///       Lightning sends and receives, force-exited VTXOs, and a recovery from seed in progress,
+///     - [Wallet::sync_onchain]: Syncs the on-chain wallet,
+///     - [Wallet::sync_exits]: Updates the status of emergency exits and advances each exit as
+///       far as possible,
+///     - [Wallet::sync_pending_lightning_send_vtxos]: Drives pending Lightning payments,
+///     - [Wallet::try_claim_all_lightning_receives]: Claims pending Lightning receives, and
+///       waits for payment when `wait` is true,
+///     - [Wallet::sync_pending_boards]: Drives pending boards: broadcasts them when it can, waits
+///       for confirmations, and registers them with the Ark server for use in off-chain
+///       payments. A board funded from an unfinalized PSBT waits for another party to
+///       broadcast its funding transaction
 ///
 /// Key capabilities
 /// - Address management:
@@ -1118,8 +1149,10 @@ struct WalletInner {
 ///
 /// 	// Create a sqlite database
 /// 	let datadir = PathBuf::from("./bark");
+/// 	fs::create_dir_all(&datadir).await.unwrap();
 ///
-/// 	// Generate and seed and store it somewhere
+/// 	// Generate a mnemonic and store it somewhere. To open the wallet
+/// 	// again, read it back instead of generating a new one.
 /// 	let mnemonic = bip39::Mnemonic::generate(12).expect("12 is valid");
 /// 	fs::write(datadir.join(MNEMONIC_FILE), mnemonic.to_string().as_bytes()).await.unwrap();
 /// 	let seed = WalletSeed::new_from_mnemonic(network, &mnemonic);
@@ -1377,7 +1410,7 @@ impl Wallet {
 		message: &[u8],
 		address: &ark::Address,
 	) -> anyhow::Result<Option<secp256k1::schnorr::Signature>> {
-		let pubkey = address.policy().user_pubkey();
+		let pubkey = address.policy().user_pubkey().context("unsupported VTXO policy")?;
 		let Some((_, keypair)) = self.pubkey_keypair(&pubkey).await? else {
 			return Ok(None);
 		};
@@ -1489,6 +1522,8 @@ impl Wallet {
 				config.change_vtxo_split_factor,
 			);
 		}
+		// A config built in code has not been through Config::load.
+		config.check_refresh_schedule()?;
 
 		let fingerprint = seed.fingerprint();
 		let lock_manager = if let Some(lm) = args.lock_manager {
@@ -1570,7 +1605,7 @@ impl Wallet {
 		cold_open::read(read_stop, chain.require_version()).await
 			.context("provided chain source doesn't meet version requirement")?;
 
-		let server = tokio::sync::OnceCell::new();
+		let server = parking_lot::RwLock::new(Arc::new(tokio::sync::OnceCell::new()));
 
 		let notifications = NotificationDispatch::new();
 		let movements = Arc::new(MovementManager::new(db.clone(), notifications.clone()));
@@ -1584,11 +1619,13 @@ impl Wallet {
 			onchain,
 			daemon: parking_lot::Mutex::new(None),
 			hark_lifecycle: Arc::new(hark_lifecycle::HarkLifecycle::default()),
+			stop_wait: tokio::sync::Mutex::new(()),
 			#[cfg(feature = "nwc")]
 			nwc: parking_lot::Mutex::new(None),
 			last_force_exit_scan_tip: tokio::sync::Mutex::new(None),
 			round_secret_nonces: RoundSecretNonces::new(),
 			finished_recovery: parking_lot::Mutex::new(None),
+			refresh: RefreshManager::new(),
 		})};
 
 		ret.inner.exit.load().await
@@ -1644,6 +1681,15 @@ impl Wallet {
 	/// returned because dropping it drops the database.
 	#[cfg(all(test, feature = "sqlite"))]
 	pub(crate) async fn offline_for_test() -> (Wallet, rusqlite::Connection) {
+		let lock_manager = Box::new(crate::lock_manager::memory::MemoryLockManager::new());
+		Self::offline_for_test_with_locks(lock_manager).await
+	}
+
+	/// Same as [Self::offline_for_test], with the given lock manager.
+	#[cfg(all(test, feature = "sqlite"))]
+	pub(crate) async fn offline_for_test_with_locks(
+		lock_manager: Box<dyn LockManager>,
+	) -> (Wallet, rusqlite::Connection) {
 		let network = Network::Regtest;
 		let seed = WalletSeed::new_from_seed(network, &[1; 64]);
 		let mut config = Config::network_default(network);
@@ -1664,10 +1710,11 @@ impl Wallet {
 		let exit = Exit::new(db.clone(), chain.clone(), movements.clone()).await.unwrap();
 		let wallet = Wallet { inner: Arc::new(WalletInner {
 			config, db, seed, exit, movements, notifications, chain,
-			lock_manager: Box::new(crate::lock_manager::memory::MemoryLockManager::new()),
-			server: tokio::sync::OnceCell::new(),
+			lock_manager,
+			server: parking_lot::RwLock::new(Arc::new(tokio::sync::OnceCell::new())),
 			onchain: None,
 			daemon: parking_lot::Mutex::new(None),
+			stop_wait: tokio::sync::Mutex::new(()),
 			finished_recovery: parking_lot::Mutex::new(None),
 			before_recovered_exit: None,
 			externally_managed_board_exits: false,
@@ -1676,6 +1723,7 @@ impl Wallet {
 			round_secret_nonces: RoundSecretNonces::new(),
 			#[cfg(feature = "nwc")]
 			nwc: parking_lot::Mutex::new(None),
+			refresh: RefreshManager::new(),
 		})};
 		(wallet, conn)
 	}
@@ -1724,13 +1772,6 @@ impl Wallet {
 			builder = builder.proxy(&proxy)
 		}
 
-		#[allow(deprecated)]
-		{
-			if let Some(ref token) = config.server_access_token {
-				builder = builder.access_token(token);
-			}
-		}
-
 		if let Some(ref ua) = config.user_agent {
 			builder = builder.user_agent(ua);
 		}
@@ -1743,7 +1784,7 @@ impl Wallet {
 		// Connect lazily if not yet connected. `get_or_try_init` ensures
 		// concurrent callers on a cold cell all await the same in-flight
 		// connect future instead of each opening a fresh gRPC channel.
-		let conn = self.inner.server.get_or_try_init(|| async {
+		let conn = self.server_cell().get_or_try_init(|| async {
 			let network = self.properties().await?.network;
 			Self::connect_to_server(&self.inner.config, network).await
 				.context("You should be connected to Ark server to perform this action")
@@ -1763,30 +1804,42 @@ impl Wallet {
 		Ok(ark_info)
 	}
 
-	pub async fn refresh_server(&self) -> anyhow::Result<()> {
-		let ark_info = self.refresh_server_read().await?;
-		self.check_and_store_server_keys(&ark_info).await
+	/// The cell holding the current connection to the Ark server.
+	///
+	/// Returns a clone so the lock on [WalletInner::server]
+	/// is never held across an await point.
+	pub(crate) fn server_cell(&self) -> Arc<tokio::sync::OnceCell<ServerConnection>> {
+		self.inner.server.read().clone()
 	}
 
-	pub(crate) async fn refresh_server_until_shutdown(&self, shutdown: &tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
-		let Some(ark_info) = crate::daemon::read_until_shutdown(shutdown, self.refresh_server_read()).await? else { return Ok(()) };
+	/// Replace the connection to the Ark server with a newly established one.
+	///
+	/// An existing connection only notices that its network path died once
+	/// its keepalive times out. Call this when the connection is likely
+	/// stale, for example after the process was suspended or the network
+	/// changed.
+	///
+	/// The existing connection is kept if the new one cannot be established
+	/// or if the server behind it is rejected.
+	pub async fn reconnect_server(&self) -> anyhow::Result<()> {
+		let (conn, ark_info) = self.prepare_server_reconnection().await?;
+		self.install_reconnected_server(conn, &ark_info).await
+	}
+
+	pub(crate) async fn reconnect_server_until_shutdown(
+		&self, shutdown: &tokio_util::sync::CancellationToken,
+	) -> anyhow::Result<()> {
+		let Some((conn, ark_info)) = crate::daemon::read_until_shutdown(
+			shutdown, self.prepare_server_reconnection(),
+		).await? else { return Ok(()) };
 		if shutdown.is_cancelled() { return Ok(()); }
-		// Key persistence is outside the interruptible RPC wait and finishes normally.
-		self.check_and_store_server_keys(&ark_info).await
+		// Key writes finish normally even if shutdown arrives after the RPC.
+		self.install_reconnected_server(conn, &ark_info).await
 	}
 
-	async fn refresh_server_read(&self) -> anyhow::Result<ArkInfo> {
-		// If the cell is still cold, initialise it with a fresh connection.
-		// If it is already initialised, run a heartbeat against the existing
-		// one — `OnceCell` does not support replacing a stored value, but
-		// `ServerConnection` is built around a tonic `Channel` which
-		// transparently reconnects, so we don't need to swap it.
-		let srv = self.inner.server.get_or_try_init(|| async {
-			let properties = self.properties().await?;
-			Self::connect_to_server(&self.inner.config, properties.network).await
-				.map_err(anyhow::Error::from)
-		}).await?;
-
+	async fn prepare_server_reconnection(&self) -> anyhow::Result<(ServerConnection, ArkInfo)> {
+		let network = self.properties().await?.network;
+		let srv = Self::connect_to_server(&self.inner.config, network).await?;
 		srv.check_connection().await?;
 		let ark_info = srv.refresh_ark_info().await?;
 		ark_info.fees.validate().context("invalid fee schedule")?;
@@ -1794,8 +1847,16 @@ impl Wallet {
 			&ark_info,
 			self.inner.config.vtxo_exit_margin,
 			self.inner.config.vtxo_refresh_expiry_threshold,
-		)?;
-		Ok(ark_info)
+		).map_err(UnsafeArkInfo)?;
+		Ok((srv, ark_info))
+	}
+
+	async fn install_reconnected_server(
+		&self, conn: ServerConnection, ark_info: &ArkInfo,
+	) -> anyhow::Result<()> {
+		self.check_and_store_server_keys(ark_info).await?;
+		*self.inner.server.write() = Arc::new(tokio::sync::OnceCell::new_with(Some(conn)));
+		Ok(())
 	}
 
 	/// Returns the configured onchain wallet, if any.
@@ -1818,6 +1879,11 @@ impl Wallet {
 	/// pubkey differs from the stored value; callers must not proceed with
 	/// server operations on error.
 	async fn check_and_store_server_keys(&self, ark_info: &ArkInfo) -> anyhow::Result<()> {
+		if let Some(expected) = self.inner.config.expected_server_pubkey {
+			if expected != ark_info.server_pubkey {
+				return Err(ServerIdentityMismatch { expected, got: Some(ark_info.server_pubkey) }.into());
+			}
+		}
 		let properties = self.properties().await?;
 
 		if let Some(stored_pubkey) = properties.server_pubkey {
@@ -1845,7 +1911,7 @@ impl Wallet {
 
 	/// Return [ArkInfo] fetched on last handshake with the Ark server
 	pub async fn ark_info(&self) -> anyhow::Result<Option<ArkInfo>> {
-		match self.inner.server.get() {
+		match self.server_cell().get() {
 			Some(srv) => Ok(Some(srv.ark_info().await)),
 			None => Ok(None),
 		}
@@ -2241,18 +2307,28 @@ impl Wallet {
 		&self,
 		threshold: BlockDelta,
 	) -> anyhow::Result<Vec<WalletVtxo>> {
-		let expiry = self.inner.chain.tip().await? + threshold;
-		let filter = VtxoFilter::new(&self).expires_before(expiry);
+		let tip = self.inner.chain.tip().await?;
+		let filter = |v: &WalletVtxo| -> anyhow::Result<bool> {
+			Ok(within_refresh_expiry_window(
+				tip, v.expiry_height(), threshold, self.config().daemon_auto_refresh,
+			))
+		};
 		Ok(self.spendable_vtxos_with(&filter).await?)
 	}
 
-	/// Performs maintenance tasks and performs refresh interactively until finished when needed.
+	/// Performs maintenance tasks and refreshes the VTXOs that need it, as
+	/// [Config::auto_refresh_strategy] says. This can spend bitcoin because a
+	/// refresh may cost fees.
 	///
-	/// This can take a long period of time due to registering boards, syncing
-	/// rounds, arkoors, checking pending lightning payments and refreshing VTXOs
-	/// if necessary.
+	/// This syncs the wallet with [Wallet::sync], makes progress on pending
+	/// rounds, and then runs [Wallet::maintenance_refresh]. With the
+	/// self-signed strategy, it first cancels the pending interactive
+	/// participations, then waits for the refresh round to finish, which can
+	/// take a long time. It does not sync the on-chain wallet or create CPFP
+	/// transactions for emergency exits.
 	pub async fn maintenance(&self) -> anyhow::Result<()> {
-		info!("Starting wallet maintenance in interactive mode");
+		let strategy = self.config().auto_refresh_strategy;
+		info!("Starting wallet maintenance, with the {} refresh strategy", strategy);
 		self.sync().await;
 
 		// First try progress any rounds that exist, best effort.
@@ -2261,24 +2337,30 @@ impl Wallet {
 			warn!("Error progressing pending rounds: {:#}", e);
 		}
 
-		// Then if there are still some participations open, try to cancel them.
-		let states = self.inner.db.get_pending_round_state_ids().await?;
-		for id in states {
-			debug!("Cancelling pending round participation {}", id);
-			let mut state = match self.lock_wait_round_state(id).await {
-				Ok(Some(s)) => s,
-				Ok(None) => continue, // round disappeared, not our problem
-				Err(e) => {
-					warn!("Failed to lock round state with id {}: {:#}", id, e);
+		// The self-signed refresh joins a round of its own, so cancel the
+		// participations still open. Delegated ones cannot be: they are the
+		// scheduled refreshes.
+		if self.config().daemon_auto_refresh && strategy == AutoRefreshStrategy::SelfSigned {
+			let states = self.inner.db.get_pending_round_state_ids().await?;
+			for id in states {
+				let mut state = match self.lock_wait_round_state(id).await {
+					Ok(Some(s)) => s,
+					Ok(None) => continue, // round disappeared, not our problem
+					Err(e) => {
+						warn!("Failed to lock round state with id {}: {:#}", id, e);
+						continue;
+					}
+				};
+				if state.state().flow_kind() == RoundFlowKind::DelegatedPending {
 					continue;
 				}
-			};
-			if let Err(e) = state.state_mut().try_cancel(self).await {
-				warn!("Error cancelling pending round: {:#}", e);
+				debug!("Cancelling pending round participation {}", id);
+				if let Err(e) = state.state_mut().try_cancel(self).await {
+					warn!("Error cancelling pending round: {:#}", e);
+				}
 			}
 		}
 
-		// And then call refresh so that we can start again.
 		let refresh = self.maintenance_refresh().await;
 		if let Err(e) = refresh.as_ref() {
 			warn!("Error refreshing VTXOs: {:#}", e);
@@ -2293,45 +2375,16 @@ impl Wallet {
 		Ok(())
 	}
 
-	/// Performs maintenance tasks and schedules delegated refresh when needed. This risks spending
-	/// users' funds because refreshing may cost fees and any pending exits will be progressed.
-	///
-	/// This can take a long period of time due to syncing the onchain wallet, registering boards,
-	/// syncing rounds, arkoors, and the exit system, checking pending lightning payments and
-	/// refreshing VTXOs if necessary.
-	pub async fn maintenance_delegated(&self) -> anyhow::Result<()> {
-		info!("Starting wallet maintenance in delegated mode");
-		self.sync().await;
-		let rounds = self.progress_pending_rounds(None).await;
-		if let Err(e) = rounds.as_ref() {
-			warn!("Error progressing pending rounds: {:#}", e);
-		}
-		let refresh = self.maybe_schedule_maintenance_refresh_delegated().await;
-		if let Err(e) = refresh.as_ref() {
-			warn!("Error refreshing VTXOs: {:#}", e);
-		}
-
-		if rounds.is_err() || refresh.is_err() {
-			bail!("Delegated maintenance encountered errors.\n\
-				progress_rounds: {:#?}\nrefresh: {:#?}",
-				rounds, refresh,
-			);
-		}
-
-		Ok(())
-	}
-
 	/// Actively join the given in-flight round `attempt` with all VTXOs due for
 	/// maintenance refresh, dropping any input the server rejects as unusable and
 	/// re-submitting the rest to the *same* attempt (the server keeps its submit
 	/// window open after a rejection, so the corrected participation still lands
 	/// in this round).
 	///
-	/// This is the shared core of interactive maintenance: the blocking
+	/// This is the shared core of self-signed maintenance: the blocking
 	/// [Wallet::maintenance_refresh] calls it and then drives the round to
 	/// completion, while the daemon calls it on the round Attempt event and lets
-	/// [Wallet::progress_pending_rounds] carry the round forward. Mirrors
-	/// [Wallet::maybe_schedule_maintenance_refresh_delegated].
+	/// [Wallet::progress_pending_rounds] carry the round forward.
 	///
 	/// Returns the id of the round state we joined, or `None` if there was
 	/// nothing economical to refresh.
@@ -2339,6 +2392,11 @@ impl Wallet {
 		&self,
 		attempt: &RoundAttempt,
 	) -> anyhow::Result<Option<RoundStateId>> {
+		if !self.config().daemon_auto_refresh {
+			return Ok(None);
+		}
+		// Joining the attempt locks the inputs right away.
+		let _guard = self.lock_refresh_schedule().await?;
 		self.maintenance_refresh_retry_loop(|part, movement_id| async move {
 			info!("Joining round {} for maintenance refresh ({} vtxos)",
 				attempt.round_seq, part.inputs.len());
@@ -2348,23 +2406,18 @@ impl Wallet {
 		}).await.context("failed to join round for maintenance refresh")
 	}
 
-	/// Checks VTXOs that are due to be refreshed, and schedules a delegated refresh if any
-	///
-	/// This will include any VTXOs within the expiry threshold
-	/// ([Config::vtxo_refresh_expiry_threshold]) or those which
-	/// are uneconomical to exit due to onchain network conditions.
-	///
-	/// Returns a [RoundStateId] if a refresh is scheduled.
-	pub async fn maybe_schedule_maintenance_refresh_delegated(
-		&self,
-	) -> anyhow::Result<Option<RoundStateId>> {
-		self.maintenance_refresh_retry_loop(|part, movement_id| async move {
-			info!("Scheduling delegated maintenance refresh ({} vtxos)", part.inputs.len());
-			Ok(Some(self.join_next_round_delegated_with_movement(part, movement_id).await?.id()))
-		}).await.context("failed to schedule delegated maintenance refresh")
+	/// Submits a delegated refresh for the next round of the VTXOs that are due
+	/// to be refreshed, if any, dropping inputs the server rejects. Also
+	/// updates the scheduled refreshes of the other VTXOs (see
+	/// [crate::refresh]). It leaves out the inputs of a scheduled refresh the
+	/// server may run already.
+	async fn delegated_maintenance_refresh(&self) -> anyhow::Result<Option<RoundStateId>> {
+		let states = self.request_delegated_refresh(Vec::new(), None).await
+			.context("failed to schedule delegated maintenance refresh")?;
+		Ok(states.first().map(|s| s.id()))
 	}
 
-	/// The retry loop shared by the interactive and delegated maintenance refreshes.
+	/// The retry loop of the interactive maintenance refresh.
 	///
 	/// Selects the VTXOs due for refresh (minus any the server has already rejected
 	/// as unusable), runs `attempt_refresh` for them, and if it fails naming unusable
@@ -2474,18 +2527,43 @@ impl Wallet {
 		bail!("Maintenance refresh failed after 10 retries");
 	}
 
-	/// Performs an interactive refresh of all VTXOs that are due to be refreshed, if any
+	/// Refreshes all VTXOs that are due to be refreshed, if any, as
+	/// [Config::auto_refresh_strategy] says.
 	///
 	/// This will include any VTXOs within the expiry threshold
-	/// ([Config::vtxo_refresh_expiry_threshold]) or those which
-	/// are uneconomical to exit due to onchain network conditions.
+	/// ([Config::vtxo_refresh_expiry_threshold]) or at the server's maximum
+	/// exit depth. If there is at least one of those, it also includes VTXOs
+	/// that should be refreshed soon, for example those which are
+	/// uneconomical to exit due to onchain network conditions.
 	///
-	/// Waits for a round to start, joins it, dropping any inputs the server rejects
-	/// as unusable and retries within the same attempt, then drives that round to
-	/// completion.
+	/// - [AutoRefreshStrategy::SelfSigned]: waits for a round to start, joins
+	///   it, dropping any inputs the server rejects as unusable and retrying
+	///   within the same attempt, then drives that round to completion.
+	/// - [AutoRefreshStrategy::Delegated]: submits a delegated refresh for the
+	///   next round, dropping any inputs the server rejects, and returns
+	///   without waiting for the round. It leaves out the inputs of a
+	///   scheduled refresh the server may run already.
+	/// - [AutoRefreshStrategy::Disabled]: does nothing. The scheduled
+	///   delegated refreshes still run at their height.
 	///
-	/// Returns a [RoundStatus] if a refresh occurs.
-	pub async fn maintenance_refresh(&self) -> anyhow::Result<Option<RoundStatus>> {
+	/// Returns `None` if nothing was refreshed.
+	pub async fn maintenance_refresh(&self) -> anyhow::Result<Option<MaintenanceRefresh>> {
+		if !self.config().daemon_auto_refresh {
+			return Ok(None);
+		}
+		match self.config().auto_refresh_strategy {
+			AutoRefreshStrategy::SelfSigned => Ok(self.self_signed_maintenance_refresh().await?
+				.map(MaintenanceRefresh::SelfSigned)),
+			AutoRefreshStrategy::Delegated => Ok(self.delegated_maintenance_refresh().await?
+				.map(MaintenanceRefresh::Delegated)),
+			AutoRefreshStrategy::Disabled => Ok(None),
+		}
+	}
+
+	/// The self-signed [Wallet::maintenance_refresh]: joins the next round
+	/// and drives it to completion. Returns the [RoundStatus] the round ended
+	/// in, if a refresh occurs.
+	async fn self_signed_maintenance_refresh(&self) -> anyhow::Result<Option<RoundStatus>> {
 		if self.get_vtxos_to_refresh().await?.is_empty() {
 			return Ok(None);
 		}
@@ -2504,10 +2582,20 @@ impl Wallet {
 				// on this same event stream.
 				let state = self.lock_wait_round_state(state_id).await?
 					.context("maintenance refresh round state vanished after joining")?;
-				return Ok(Some(self.drive_round_state(state, &mut events).await?));
+				let status = self.drive_round_state(state, &mut events).await?;
+				self.flush_refresh_schedule_after_round().await;
+				return Ok(Some(status));
 			}
 		}
 		Ok(None)
+	}
+
+	/// Update the scheduled refreshes after a round the caller drove to its end.
+	/// Errors are only logged: the round itself succeeded.
+	async fn flush_refresh_schedule_after_round(&self) {
+		if let Err(e) = self.flush_refresh_schedule_if_due().await {
+			warn!("Error updating the scheduled refreshes: {:#}", e);
+		}
 	}
 
 	/// Run Bark's public best-effort sync.
@@ -2579,18 +2667,26 @@ impl Wallet {
 				}
 			},
 			async {
+				if let Err(e) = self.sync_pending_arkoor_receives().await {
+					warn!("Error syncing pending arkoor receives: {:#}", e);
+				}
+			},
+			async {
 				if let Err(e) = self.try_claim_all_lightning_receives(false).await {
 					warn!("Error claiming pending lightning receives: {e:#}");
 				}
 			},
 		);
+
+		// Last: the syncs above can store new VTXOs and free inputs.
+		self.flush_refresh_schedule_after_round().await;
 	}
 
-	/// Sync the transaction status of unilateral exits
+	/// Sync the status of emergency exits
 	///
-	/// This will not progress the unilateral exits in any way, it will merely check the
-	/// transaction status of each transaction as well as check whether any exits have become
-	/// claimable or have been claimed.
+	/// This checks the transaction status of each exit, advances each exit as far as possible,
+	/// and rebroadcasts an exit package whose CPFP left the mempool. It does not create or
+	/// fee-bump CPFP transactions. Use [Wallet::progress_exits] for that.
 	pub async fn sync_exits(&self) -> anyhow::Result<()> {
 		self.exit_mgr().sync(&self).await?;
 		Ok(())
@@ -2607,13 +2703,21 @@ impl Wallet {
 
 	/// Presign the CPFP children needed to unilaterally (emergency) exit the given VTXOs.
 	///
-	/// Thin wrapper over [Exit::presign_emergency_exit]; see it and [PresignedExits] for the
-	/// broadcast rules and the wallet state this touches.
+	/// Syncs the onchain wallet and the exits first, so the children spend the current funds
+	/// and the plan reflects the current chain state, then calls
+	/// [Exit::presign_emergency_exit]; see it and [PresignedExits] for the broadcast rules and
+	/// the wallet state this touches.
 	pub async fn presign_emergency_exit(
 		&self,
 		vtxos: &[VtxoId],
 		fee_rate: Option<FeeRate>,
 	) -> anyhow::Result<PresignedExits, ExitError> {
+		self.sync_onchain().await.map_err(|e| ExitError::InternalError {
+			error: format!("failed to sync the onchain wallet: {:#}", e),
+		})?;
+		self.sync_exits().await.map_err(|e| ExitError::InternalError {
+			error: format!("failed to sync exits: {:#}", e),
+		})?;
 		self.exit_mgr().presign_emergency_exit(vtxos, self, fee_rate).await
 	}
 
@@ -2752,7 +2856,7 @@ impl Wallet {
 
 	/// Builds a participation that refreshes `vtxos` into a single new VTXO.
 	///
-	/// With more than [MAX_NB_ROUND_PARTICIPATION_INPUTS] VTXOs, only those
+	/// With more VTXOs than the server takes in one participation, only those
 	/// that expire first are included. Returns [None] if `vtxos` is empty.
 	pub async fn build_refresh_participation<V: VtxoRef>(
 		&self,
@@ -2761,12 +2865,9 @@ impl Wallet {
 		self.inner_build_refresh_participation(vtxos, None).await
 	}
 
-	/// Same as [Wallet::build_refresh_participation], with the refresh fee
-	/// calculated at `height`.
+	/// Build a refresh using the fee schedule at the caller's authorized height.
 	pub async fn build_scheduled_refresh_participation<V: VtxoRef>(
-		&self,
-		vtxos: impl IntoIterator<Item = V>,
-		height: BlockHeight,
+		&self, vtxos: impl IntoIterator<Item = V>, height: BlockHeight,
 	) -> anyhow::Result<Option<RoundParticipation>> {
 		self.inner_build_refresh_participation(vtxos, Some(height)).await
 	}
@@ -2803,28 +2904,28 @@ impl Wallet {
 			vtxos
 		};
 
-		// The server refuses more inputs, so refresh the ones expiring first
-		// and leave the rest for a later round.
-		if vtxos.len() > MAX_NB_ROUND_PARTICIPATION_INPUTS {
-			warn!("Refreshing only the {} of {} VTXOs that expire first",
-				MAX_NB_ROUND_PARTICIPATION_INPUTS, vtxos.len(),
-			);
-			vtxos.sort_by_key(|v| v.expiry_height());
-			vtxos.truncate(MAX_NB_ROUND_PARTICIPATION_INPUTS);
-		}
-		let total_amount = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
-
 		if vtxos.is_empty() {
 			info!("Skipping refresh since no VTXOs are provided.");
 			return Ok(None);
 		}
-		ensure!(total_amount >= VTXO_DUST,
-			"vtxo amount must be at least {} to participate in a round",
-			VTXO_DUST,
-		);
+
+		// The server refuses more inputs than its cap, so refresh the ones
+		// expiring first and leave the rest for a later round.
+		let (_, ark_info) = self.require_server().await?;
+		let (max_inputs, max_amount) = Self::refresh_participation_limits(&ark_info);
+		ensure!(max_inputs > 0 && max_amount != Some(Amount::ZERO), refresh::ROUNDS_DISABLED);
+		if vtxos.len() > max_inputs {
+			ensure!(self.config().daemon_auto_refresh,
+				"the reviewed refresh exceeds the server limit of {max_inputs} inputs");
+			warn!("Refreshing only the {} of {} VTXOs that expire first",
+				max_inputs, vtxos.len(),
+			);
+			vtxos.sort_by_key(|v| v.expiry_height());
+			vtxos.truncate(max_inputs);
+		}
+		let total_amount = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
 
 		// Calculate refresh fees
-		let (_, ark_info) = self.require_server().await?;
 		let refresh_height = match height {
 			Some(height) => height,
 			None => self.inner.chain.tip().await?,
@@ -2838,6 +2939,15 @@ impl Wallet {
 		info!("Refreshing {} VTXOs (total amount = {}, fee = {}, output = {}).",
 			vtxos.len(), total_amount, fee, output_amount,
 		);
+		// Check the single output before a key is derived for it, so a
+		// refresh the server refuses costs no key.
+		if let Some(max) = max_amount {
+			ensure!(output_amount <= max,
+				"the refresh output of {} exceeds the server's maximum participation amount of {}",
+				output_amount, max,
+			);
+		}
+
 		let (user_keypair, _) = self.derive_store_next_keypair().await?;
 		let req = VtxoRequest {
 			policy: VtxoPolicy::Pubkey(PubkeyVtxoPolicy { user_pubkey: user_keypair.public_key() }),
@@ -2851,7 +2961,13 @@ impl Wallet {
 		}))
 	}
 
-	/// This will refresh all provided VTXOs in an interactive round and wait until end
+	/// This will refresh the provided VTXOs in an interactive round and wait until end
+	///
+	/// With more VTXOs than the server takes in one participation, only the
+	/// ones that expire first are refreshed. The rest stay for another call.
+	///
+	/// VTXOs that must or should be refreshed are added too (see
+	/// [Wallet::interactive_refresh_set]).
 	///
 	/// Returns the [RoundStatus] of the round if a successful refresh occurred.
 	/// It will return [None] if no [Vtxo] needed to be refreshed.
@@ -2859,24 +2975,59 @@ impl Wallet {
 		&self,
 		vtxos: impl IntoIterator<Item = V>,
 	) -> anyhow::Result<Option<RoundStatus>> {
-		let participation = match self.build_refresh_participation(vtxos).await? {
-			Some(participation) => participation,
+		let vtxos = vtxos.into_iter().map(|v| v.vtxo_id()).collect::<Vec<_>>();
+		if vtxos.is_empty() {
+			return Ok(None);
+		}
+		let state = match self.join_next_round_refresh(vtxos).await? {
+			Some(state) => state,
 			None => return Ok(None),
 		};
 
-		Ok(Some(self.participate_round(participation, Some(RoundMovement::Refresh)).await?))
+		info!("Waiting for a round start...");
+		let mut events = self.subscribe_round_events().await?;
+		let status = self.drive_round_state(state, &mut events).await?;
+		self.flush_refresh_schedule_after_round().await;
+		Ok(Some(status))
 	}
 
-	/// This will refresh all provided VTXOs in delegated (non-interactive) mode
+	/// Register an interactive refresh of `vtxos` for the next round.
 	///
-	/// Returns the [StoredRoundState] which can be used to track the round's
-	/// progress later by calling sync. It will return [None] if no [Vtxo]
-	/// needed to be refreshed.
+	/// Does not wait for the round: the caller or the daemon drives it.
+	/// VTXOs that must or should be refreshed are added too (see
+	/// [Wallet::interactive_refresh_set]).
+	///
+	/// Like [Wallet::refresh_vtxos], it refreshes at most as many VTXOs as the
+	/// server takes in one participation, the ones that expire first.
+	/// The inputs of the returned state's participation are the VTXOs that
+	/// were included.
+	///
+	/// Returns [None] if there is nothing to refresh.
+	pub async fn join_next_round_refresh(
+		&self,
+		vtxos: Vec<VtxoId>,
+	) -> anyhow::Result<Option<StoredRoundState>> {
+		// Held only until registration: a flush then leaves the inputs alone.
+		let _guard = self.lock_refresh_schedule().await?;
+		let set = self.interactive_refresh_set(vtxos).await?;
+		let participation = match self.build_refresh_participation(set).await? {
+			Some(participation) => participation,
+			None => return Ok(None),
+		};
+		Ok(Some(self.join_next_round(participation, Some(RoundMovement::Refresh)).await?))
+	}
+
+	/// This will refresh all provided VTXOs in delegated (non-interactive)
+	/// mode, in the next round. VTXOs that must or should be refreshed are
+	/// added too (see [Wallet::request_delegated_refresh]).
+	///
+	/// Returns the [StoredRoundState] holding the first provided VTXO, to
+	/// track the round with sync. Returns [None] if no [Vtxo] was provided.
 	pub async fn refresh_vtxos_delegated<V: VtxoRef>(
 		&self,
 		vtxos: impl IntoIterator<Item = V>,
 	) -> anyhow::Result<Option<StoredRoundState<Unlocked>>> {
-		self.refresh_vtxos_delegated_identified(vtxos, None).await
+		self.refresh_vtxos_delegated_at(vtxos, None).await
 	}
 
 	/// The same delegated refresh owner with a durable caller authorization ID.
@@ -2894,27 +3045,47 @@ impl Wallet {
 
 	/// Same as [Wallet::refresh_vtxos_delegated] but it schedules the refresh for
 	/// the given block height instead of the next round (see [Wallet::join_delegated_round]).
+	/// A VTXO scheduled earlier keeps its schedule, and the returned state
+	/// is the one holding it.
 	pub async fn refresh_vtxos_scheduled<V: VtxoRef>(
 		&self,
 		vtxos: impl IntoIterator<Item = V>,
 		scheduled_height: BlockHeight,
 	) -> anyhow::Result<Option<StoredRoundState<Unlocked>>> {
-		let part = match self
-			.build_scheduled_refresh_participation(vtxos, scheduled_height).await?
-		{
-			Some(participation) => participation,
-			None => return Ok(None),
-		};
+		self.refresh_vtxos_delegated_at(vtxos, Some(scheduled_height)).await
+	}
 
-		Ok(Some(self.join_delegated_round(
-			part, Some(RoundMovement::Refresh), Some(scheduled_height),
-		).await?))
+	async fn refresh_vtxos_delegated_at<V: VtxoRef>(
+		&self,
+		vtxos: impl IntoIterator<Item = V>,
+		scheduled_height: Option<BlockHeight>,
+	) -> anyhow::Result<Option<StoredRoundState<Unlocked>>> {
+		let vtxos = vtxos.into_iter().map(|v| v.vtxo_id()).collect::<Vec<_>>();
+		let first = match vtxos.first() {
+			Some(id) => *id,
+			None => {
+				info!("Skipping refresh since no VTXOs are provided.");
+				return Ok(None);
+			},
+		};
+		let states = self.request_delegated_refresh(vtxos, scheduled_height).await?;
+		Ok(states.into_iter().find(|s| {
+			s.state().participation().inputs.iter().any(|v| v.id() == first)
+		}))
 	}
 
 	/// This will find all VTXOs that meets must-refresh criteria. Then, if there are some VTXOs to
-	/// refresh, it will also add those that meet should-refresh criteria.
+	/// refresh, it will also add those that meet should-refresh criteria. It leaves out the
+	/// inputs of a scheduled refresh the server may run already.
 	pub async fn get_vtxos_to_refresh(&self) -> anyhow::Result<Vec<WalletVtxo>> {
-		self.verified_refresh_candidates(false).await
+		if !self.config().daemon_auto_refresh {
+			return self.verified_refresh_candidates(false).await;
+		}
+		let ids = self.interactive_refresh_set(Vec::new()).await?;
+		let mut vtxos = self.spendable_vtxos().await?;
+		vtxos.retain(|v| ids.contains(&v.id()));
+		Ok(vtxos)
+
 	}
 
 	/// Required inputs only: optional healthy inputs must not inflate fee authority.
@@ -2944,11 +3115,16 @@ impl Wallet {
 	}
 
 	async fn local_vtxos_to_refresh(&self) -> anyhow::Result<Vec<WalletVtxo>> {
-		self.spendable_vtxos_with(&RefreshStrategy::should_refresh_if_must(
-			self,
-			self.inner.chain.tip().await?,
-			self.inner.chain.fee_rates().await.fast,
-		)).await
+		let tip = self.inner.chain.tip().await?;
+		let fee_rate = self.inner.chain.fee_rates().await.fast;
+		let mut spendable = self.spendable_vtxos().await?;
+		let mut required = spendable.clone();
+		RefreshStrategy::must_refresh(self, tip, fee_rate).filter_vtxos(&mut required).await?;
+		if required.is_empty() {
+			return Ok(required);
+		}
+		RefreshStrategy::should_refresh(self, tip, fee_rate).filter_vtxos(&mut spendable).await?;
+		Ok(spendable)
 	}
 
 	/// Returns `true` when at least one stale local candidate was transitioned
@@ -3070,14 +3246,16 @@ impl Wallet {
 		Ok(self.spendable_vtxos().await?.iter().map(|v| v.expiry_height()).min())
 	}
 
-	/// Returns the next block height at which we have a VTXO that we
-	/// want to refresh
+	/// Returns the first block height at which a VTXO must be refreshed
+	/// because it is within [Config::vtxo_refresh_expiry_threshold] blocks
+	/// of its expiry
 	pub async fn get_next_required_refresh_blockheight(
 		&self,
 	) -> anyhow::Result<Option<BlockHeight>> {
 		let first_expiry = self.get_first_expiring_vtxo_blockheight().await?;
 		Ok(first_expiry.map(|h| {
-			h.saturating_sub(self.inner.config.vtxo_refresh_expiry_threshold)
+			let first = must_refresh_height(h, self.inner.config.vtxo_refresh_expiry_threshold);
+			if self.config().daemon_auto_refresh { first } else { first + BlockDelta::new(1) }
 		}))
 	}
 
@@ -3120,6 +3298,9 @@ impl Wallet {
 
 	/// Starts a daemon for the wallet.
 	///
+	/// The daemon begins by replacing the wallet's connection to the Ark
+	/// server, and replaces it again whenever it has to reconnect.
+	///
 	/// The daemon uses the onchain wallet stored in [OpenWalletArgs::onchain] (if any)
 	/// for background onchain syncing and exit fee-bumping.
 	///
@@ -3157,6 +3338,42 @@ impl Wallet {
 
 	/// Freeze the resource generation without dropping the round state machine.
 	pub fn interrupt_hark_forfeit_wait(&self) { self.inner.hark_lifecycle.stop(); }
+
+	/// Wakes the daemon for the wallet: restarts it on a new connection to
+	/// the Ark server, or starts one if none is running.
+	///
+	/// A connection can die without the daemon noticing for over a minute,
+	/// for example when a mobile app is suspended in the background. Call
+	/// this when the app returns to the foreground: the new daemon
+	/// reconnects and, unless [crate::DaemonConfig::manual_sync] is set, syncs
+	/// right away instead of waiting on the stale connection. While the
+	/// server is unreachable it keeps trying to reconnect and does not use
+	/// the stale connection.
+	///
+	/// This returns right away. The new daemon first gives the previous one
+	/// a few seconds to finish its work in flight. Whatever is still
+	/// running after that is aborted, because a request stuck on the dead
+	/// connection would otherwise keep holding wallet locks the new daemon
+	/// needs. The interrupted work is picked up again by the new daemon's
+	/// sync, like after a crash.
+	pub fn wake_daemon(&self) -> anyhow::Result<()> {
+		let mut daemon = self.inner.daemon.lock();
+		let previous = daemon.take();
+		// NWC serving survives a restart, so it only starts here when no
+		// daemon was running, as in [Wallet::start_daemon].
+		#[cfg(feature = "nwc")]
+		let start_nwc = previous.is_none();
+		*daemon = Some(crate::daemon::wake_daemon(self, previous));
+
+		#[cfg(feature = "nwc")]
+		if start_nwc {
+			if let Some(manager) = self.inner.nwc.lock().as_ref() {
+				manager.start_all();
+			}
+		}
+
+		Ok(())
+	}
 
 	/// Register Nostr Wallet Connect, serving the connections in `connections`
 	/// on the relays stored with them.
@@ -3196,12 +3413,14 @@ impl Wallet {
 
 	/// Stops the daemon for the wallet if it is running, otherwise does nothing.
 	pub fn stop_daemon(&self) {
+		// NWC stops under the daemon lock, so a concurrent
+		// [Wallet::start_daemon] cannot restart it in between.
+		let mut daemon = self.inner.daemon.lock();
 		#[cfg(feature = "nwc")]
 		if let Some(manager) = self.inner.nwc.lock().as_ref() {
 			manager.stop_all();
 		}
 
-		let mut daemon = self.inner.daemon.lock();
 		if let Some(handle) = daemon.take() {
 			handle.stop();
 		}
@@ -3209,13 +3428,22 @@ impl Wallet {
 
 	/// Stops the daemon for the wallet if it is running and waits until its
 	/// tasks have finished.
+	///
+	/// A call made while another one waits waits for that stop to finish, then
+	/// stops a daemon started in the meantime. A start made while a call waits
+	/// goes ahead, so callers that need the daemon to stay stopped, e.g. to
+	/// wipe the datadir, must not start it meanwhile.
 	pub async fn stop_daemon_wait(&self) -> anyhow::Result<()> {
-		#[cfg(feature = "nwc")]
-		if let Some(manager) = self.inner.nwc.lock().as_ref() {
-			manager.stop_all();
-		}
-
-		let handle = self.inner.daemon.lock().take();
+		let _stop_wait = self.inner.stop_wait.lock().await;
+		let handle = {
+			// See [Wallet::stop_daemon] for why NWC stops under the daemon lock.
+			let mut daemon = self.inner.daemon.lock();
+			#[cfg(feature = "nwc")]
+			if let Some(manager) = self.inner.nwc.lock().as_ref() {
+				manager.stop_all();
+			}
+			daemon.take()
+		};
 		if let Some(handle) = handle {
 			handle.stop_wait().await?;
 		}
@@ -3247,8 +3475,13 @@ impl Wallet {
 
 		// TODO(pc): Investigate if we should first load `WalletVtxo` in case we have other reasons
 		//  to exclude VTXOs other than pending boards. This works for now.
-		let in_progress_boards = self.boards_in_progress().await?;
-		ids.retain(|id| !in_progress_boards.iter().any(|b| b.vtxo_id == *id));
+		let mut in_progress = self.boards_in_progress().await?.into_iter()
+			.map(|b| b.vtxo_id).collect::<HashSet<_>>();
+		in_progress.extend(self.legacy_boards_in_progress().await?.into_iter().map(|b| b.vtxo_id));
+		for receive in self.pending_arkoor_receives().await? {
+			in_progress.extend(receive.vtxo_ids());
+		}
+		ids.retain(|id| !in_progress.contains(id));
 		if ids.is_empty() {
 			return Ok(());
 		}
@@ -3444,6 +3677,31 @@ mod tests {
 		MISSING_SERVER_TRANSPORT_HELP,
 	};
 
+	/// Before the stop lock, the second call found no daemon to stop and
+	/// returned while the first was still waiting for the daemon's tasks.
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn an_overlapping_stop_waits_for_the_first() {
+		use std::future::Future;
+		use std::task::Poll;
+
+		let (wallet, _conn) = super::Wallet::offline_for_test().await;
+
+		// On this current-thread runtime the daemon only runs while the test
+		// awaits, so the first stop is still waiting for it when polled once.
+		wallet.start_daemon().unwrap();
+		let mut first = Box::pin(wallet.stop_daemon_wait());
+		let mut second = Box::pin(wallet.stop_daemon_wait());
+		let pending = std::future::poll_fn(|cx| Poll::Ready((
+			first.as_mut().poll(cx).is_pending(),
+			second.as_mut().poll(cx).is_pending(),
+		)));
+		assert_eq!(pending.await, (true, true), "a stop returned before the daemon stopped");
+
+		first.await.unwrap();
+		second.await.unwrap();
+	}
+
 	#[test]
 	fn no_transport_connect_error_is_reworded_for_wallet_users() {
 		let err = wrap_server_connect_error(CreateEndpointError::NoTransportBackend.into());
@@ -3494,10 +3752,13 @@ mod tests {
 			required_board_confirmations,
 			max_user_invoice_cltv_delta: BlockDelta::new(100),
 			min_board_amount: Amount::from_sat(1000),
+			max_board_amount: None,
 			vtxo_expiry_delta: BlockDelta::new(vtxo_lifetime),
 			offboard_feerate: FeeRate::ZERO,
 			max_offboard_inputs: 1,
 			max_round_participation_outputs: 4,
+			max_round_participation_inputs: None,
+			max_round_amount: None,
 			ln_receive_anti_dos_required: false,
 			fees: Default::default(),
 			max_vtxo_exit_depth: 10,

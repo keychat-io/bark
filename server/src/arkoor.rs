@@ -129,10 +129,16 @@ impl Server {
 		&self,
 		builder: ArkoorPackageBuilder<ServerCanCosign>,
 	) -> anyhow::Result<(ArkoorPackageBuilder<ServerSigned>, u64)> {
-		let vtxo_guard = self.vtxos_in_flux.try_lock(builder.input_ids()).map_err(|e| {
-			slog!(ArkoorInputAlreadyInFlux, vtxo: e.id);
-			badarg_err!("some VTXO is already locked by another process: {}", e.id)
-		})?;
+		// Another request of the same client can hold an input briefly, so
+		// tag the refusal for the client to retry.
+		let vtxo_guard = match self.vtxos_in_flux.try_lock(builder.input_ids()) {
+			Ok(guard) => guard,
+			Err(e) => {
+				slog!(ArkoorInputAlreadyInFlux, vtxo: e.id);
+				return badarg!("some VTXO is already locked by another process: {}", e.id)
+					.in_flight_inputs([e.id]);
+			},
+		};
 
 		// The only cosign path that spends htlc-recv vtxos is the lightning
 		// receive claim, so cosigning their spend resolves them as fulfilled.
@@ -190,7 +196,7 @@ impl Server {
 		}
 
 		let total_input_amount = input_vtxo_states.iter().map(|v| v.vtxo.amount()).sum();
-		let request = request.set_vtxos(input_vtxo_states.into_iter().map(|v| v.vtxo))?;
+		let request = request.set_vtxos(input_vtxo_states.iter().map(|v| v.vtxo.clone()))?;
 
 		check_max_amount("arkoor send", total_input_amount, self.config.max_arkoor_amount)?;
 
@@ -202,11 +208,10 @@ impl Server {
 			.badarg("invalid cosign request")?;
 
 		// Check spendability now that we have the spending txids from the
-		// builder. We use check_spendable_for_oor which allows a vtxo that&
+		// builder. We use check_spendable_for_oor which allows a vtxo that
 		// is already OOR-spent by the same tx (idempotent retry).
 		let chain_tip = self.chain_tip().height;
 		let spend_map: HashMap<VtxoId, Txid> = builder.spend_info().collect();
-		let input_vtxo_states = self.db.read(async |t| t.get_user_vtxos_by_id(&input_vtxo_ids).await).await?;
 		for v in &input_vtxo_states {
 			// An expired vtxo can only leave the Ark through a round or an
 			// offboard. Passing it on as an arkoor would hand the receiver

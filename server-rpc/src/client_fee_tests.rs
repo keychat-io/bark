@@ -105,7 +105,6 @@ fn live_fee_reload_updates_cache_and_never_falls_back_on_failure() {
 				.unwrap();
 			let interceptor = ArkServiceInterceptor {
 				pver: None,
-				access_token: None,
 				user_agent: "fee-test/1".parse().unwrap(),
 			};
 			let connection = ServerConnection {
@@ -115,9 +114,10 @@ fn live_fee_reload_updates_cache_and_never_falls_back_on_failure() {
 				))),
 				client: ArkServiceClient::with_interceptor(channel.clone(), interceptor.clone()),
 				mailbox_client: mailbox::MailboxServiceClient::with_interceptor(
-					channel,
-					interceptor,
+					channel.clone(),
+					interceptor.clone(),
 				),
+				board_client: board::BoardServiceClient::with_interceptor(channel, interceptor),
 			};
 			let mut changed = original.clone();
 			changed

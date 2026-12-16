@@ -9,6 +9,8 @@ mod embedded {
 }
 
 mod ban;
+pub mod board;
+pub mod board_legacy;
 pub mod block;
 pub mod data_migrations;
 pub mod hold;
@@ -24,9 +26,11 @@ pub mod xpay;
 
 mod model;
 mod query;
+mod timestamp;
 
 pub use self::block::BlockTable;
 pub use self::model::*;
+pub use self::timestamp::PgTimestamp;
 
 
 use std::borrow::Borrow;
@@ -44,10 +48,9 @@ use ark::vtxo::{Bare, Full};
 use bb8::{ManageConnection, Pool, PooledConnection};
 use bb8_postgres::PostgresConnectionManager;
 use bdk_wallet::{chain::Merge, ChangeSet};
-use bitcoin::{Amount, OutPoint, Script, Transaction, Txid};
+use bitcoin::{Amount, Transaction, Txid};
 use bitcoin::consensus::{serialize, deserialize};
 use bitcoin::secp256k1::{self, PublicKey};
-use chrono::Local;
 use futures::Stream;
 use tokio_postgres::{Client, NoTls, RowStream};
 use tokio_postgres::types::Type;
@@ -106,6 +109,7 @@ impl MailboxEntry {
 			MailboxPayload::LightningReceive { .. } => MailboxType::LnRecvPendingPayment,
 			MailboxPayload::RecoveryVtxoIds { .. } => MailboxType::RecoveryVtxoId,
 			MailboxPayload::LightningSendFinished { .. } => MailboxType::LnSendFinished,
+			MailboxPayload::BoardVtxoCreated { .. } => MailboxType::BoardVtxoCreated,
 		}
 	}
 
@@ -117,6 +121,7 @@ impl MailboxEntry {
 			MailboxPayload::LightningReceive { .. } => 1,
 			MailboxPayload::RecoveryVtxoIds { vtxo_ids } => vtxo_ids.len(),
 			MailboxPayload::LightningSendFinished { .. } => 1,
+			MailboxPayload::BoardVtxoCreated { .. } => 1,
 		}
 	}
 }
@@ -142,6 +147,10 @@ pub enum MailboxPayload {
 		preimage: Option<Secret<Preimage>>,
 		/// Why it failed. `None` on success and on pre-V69 rows.
 		failure: Option<LightningFailureKind>,
+	},
+	/// watchmand created the board vtxo.
+	BoardVtxoCreated {
+		vtxo_id: VtxoId,
 	},
 }
 
@@ -442,12 +451,22 @@ impl<'t> Tx<'t> {
 		query::get_used_vtxo_policies(&self, policies).await
 	}
 
+	/// The user VTXO with this id. A server-internal record with this id is
+	/// not found, like an unknown id.
 	pub async fn get_user_vtxo_by_id(&self, id: VtxoId) -> anyhow::Result<VtxoState> {
 		let v = self.get_server_vtxo_by_id(id).await?;
-		match v.try_into_user_vtxo_state() {
-			Ok(v) => Ok(v),
-			Err(_) => bail!("requested VTXO {} is not a user VTXO", id),
-		}
+		Ok(v.try_into_user_vtxo_state().ok().not_found([id], "VTXO not found")?)
+	}
+
+	/// Like [Self::get_user_vtxos_by_id], but unknown ids and server-internal
+	/// records are left out instead of failing the lookup.
+	pub async fn get_existing_user_vtxos_by_id(
+		&self,
+		ids: &[VtxoId],
+	) -> anyhow::Result<HashMap<VtxoId, VtxoState>> {
+		Ok(query::get_existing_vtxos_by_id(&self, ids).await?.into_iter()
+			.filter_map(|(id, v)| Some((id, v.try_into_user_vtxo_state().ok()?)))
+			.collect())
 	}
 
 	pub async fn get_user_vtxos_by_id(&self, ids: &[VtxoId]) -> anyhow::Result<Vec<VtxoState>> {
@@ -656,6 +675,19 @@ impl<'t> Tx<'t> {
 					telemetry::set_mailbox_get_metric(mailbox_type, 1);
 					continue;
 				},
+				MailboxType::BoardVtxoCreated => {
+					ensure!(res.last().map(|e| e.checkpoint) != Some(cp),
+						"corrupt db: incorrect checkpoint {}", cp,
+					);
+					let vtxo_id = VtxoId::from_str(row.get("vtxo_id"))
+						.context("invalid vtxo id in board vtxo created notification")?;
+					res.push(MailboxEntry {
+						checkpoint: cp,
+						payload: MailboxPayload::BoardVtxoCreated { vtxo_id },
+					});
+					telemetry::set_mailbox_get_metric(mailbox_type, 1);
+					continue;
+				},
 				MailboxType::ArkoorReceive |
 					MailboxType::RecoveryVtxoId => {},
 			}
@@ -670,6 +702,7 @@ impl<'t> Tx<'t> {
 						MailboxPayload::RecoveryVtxoIds { vtxo_ids: vec![] }
 					},
 					MailboxType::RoundParticipationCompleted
+						| MailboxType::BoardVtxoCreated
 						| MailboxType::LnRecvPendingPayment
 						| MailboxType::LnSendFinished =>
 					{
@@ -697,7 +730,8 @@ impl<'t> Tx<'t> {
 				}
 				MailboxPayload::RoundParticipationCompleted { .. }
 					| MailboxPayload::LightningReceive { .. }
-					| MailboxPayload::LightningSendFinished { .. } =>
+					| MailboxPayload::LightningSendFinished { .. }
+					| MailboxPayload::BoardVtxoCreated { .. } =>
 				{
 					unreachable!("continued in match above");
 				}
@@ -714,9 +748,9 @@ impl<'t> Tx<'t> {
 	}
 
 	/// Store the completed round participations in their mailboxes, one
-	/// message per distinct pair, all under a single checkpoint.
+	/// message and checkpoint per distinct pair.
 	///
-	/// Returns `None` if there is nothing to store.
+	/// Returns the highest checkpoint, or `None` if there is nothing to store.
 	pub async fn store_round_participations_in_mailbox(
 		&self,
 		participations: impl IntoIterator<Item = (MailboxIdentifier, UnlockHash)>,
@@ -737,22 +771,22 @@ impl<'t> Tx<'t> {
 			&format!("SELECT pg_advisory_xact_lock({})", AdvisoryLock::MailboxWrite as i64), &[],
 		).await?;
 
-		let checkpoint: i64 = self.query_one("SELECT next_checkpoint()", &[]).await?.get(0);
-
+		// Each pair is a single-row message, and the reader allows only one of
+		// those per checkpoint, so next_checkpoint() runs once per row.
 		let statement = self.prepare_typed("
 			INSERT INTO mailbox (unblinded_mailbox_id, unlock_hash, checkpoint, mailbox_type, created_at)
-			SELECT m, h, $3, $4::TEXT::mailbox_type, NOW()
-			FROM unnest($1::TEXT[], $2::TEXT[]) AS p(m, h);
-		", &[Type::TEXT_ARRAY, Type::TEXT_ARRAY, Type::INT8, Type::TEXT]).await?;
-		let rows_updated = self.execute(&statement, &[
+			SELECT m, h, next_checkpoint(), $3::TEXT::mailbox_type, NOW()
+			FROM unnest($1::TEXT[], $2::TEXT[]) AS p(m, h)
+			RETURNING checkpoint;
+		", &[Type::TEXT_ARRAY, Type::TEXT_ARRAY, Type::TEXT]).await?;
+		let rows = self.query(&statement, &[
 			&mailbox_ids,
 			&unlock_hashes,
-			&checkpoint,
 			&MailboxType::RoundParticipationCompleted.as_str(),
 		]).await?;
-		debug_assert_eq!(rows_updated, mailbox_ids.len() as u64);
+		debug_assert_eq!(rows.len(), mailbox_ids.len());
 
-		Ok(Some(checkpoint as u64))
+		Ok(rows.iter().map(|r| r.get::<_, i64>("checkpoint") as u64).max())
 	}
 
 	/// Store a lightning receive notification in the mailbox.
@@ -1002,32 +1036,6 @@ impl<'t> Tx<'t> {
 		Ok(())
 	}
 
-	/// Bind a board funding output to `exit_txid`, unless it is bound
-	/// already. Returns the exit txid the output is bound to.
-	pub async fn bind_board_exit(
-		&self,
-		funding_outpoint: OutPoint,
-		funding_spk: &Script,
-		exit_txid: Txid,
-	) -> anyhow::Result<Txid> {
-		let insert = self.prepare_typed(
-			"INSERT INTO board_exit (funding_outpoint, funding_spk, exit_txid)
-			VALUES ($1, $2, $3) ON CONFLICT DO NOTHING;",
-			&[Type::TEXT, Type::BYTEA, Type::TEXT],
-		).await?;
-		let outpoint = funding_outpoint.to_string();
-		let spk = funding_spk.as_bytes();
-		self.execute(&insert, &[&outpoint, &spk, &exit_txid.to_string()]).await?;
-
-		// a separate statement, so it sees a row a concurrent insert committed
-		let select = self.prepare_typed(
-			"SELECT exit_txid FROM board_exit WHERE funding_outpoint = $1 AND funding_spk = $2;",
-			&[Type::TEXT, Type::BYTEA],
-		).await?;
-		let row = self.query_one(&select, &[&outpoint, &spk]).await?;
-		Ok(Txid::from_str(row.get("exit_txid"))?)
-	}
-
 	/// Flip `wallet_commit` from FALSE to TRUE for the given offboard.
 	/// Returns whether this call actually did the transition (`true`) or
 	/// found the row already committed (`false`). Errors if the row is
@@ -1128,11 +1136,11 @@ impl<'t> Tx<'t> {
 			VALUES ($1, $2, NOW(), $3)
 		").await?;
 
-		let expires_at = Local::now() + lifetime;
+		let expires_at = jiff::Timestamp::now() + lifetime;
 		let _ = self.execute(&stmt, &[
 			&pubkey.to_string(),
 			&&tweak.to_be_bytes()[..],
-			&expires_at,
+			&PgTimestamp(expires_at),
 		]).await.context("inserting ephemeral tweak")?;
 
 		slog!(StoredEphemeralTweak, pubkey, expires_at);

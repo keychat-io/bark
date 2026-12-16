@@ -5,8 +5,9 @@
 //! - **Parsing**: [`Wallet::parse_payment_request`] accepts any payment string
 //!   the wallet understands (BIP 321 URIs, `lightning:` URIs, BOLT11
 //!   invoices, BOLT12 offers, lightning addresses, LNURL-pay links, LUD-17
-//!   `lnurlp://` URIs, output scripts, bitcoin addresses, ark addresses) and
-//!   returns structured [`PaymentRequest`] with per-method validation errors.
+//!   `lnurlp://` URIs, output scripts, bitcoin addresses, ark addresses, and
+//!   Money Badger merchant QRs) and returns structured [`PaymentRequest`]
+//!   with per-method validation errors.
 //!
 //! - **Construction**: [`Wallet::bip321_uri`] returns a [`BarkBip321UriBuilder`]
 //!   for creating BIP 321 URIs backed by the wallet's Ark and Lightning
@@ -237,6 +238,8 @@ pub struct BarkBip321UriBuilder<'a> {
 	wallet: &'a mut Wallet,
 	// context such as the REST server.
 	onchain_wallet: Option<&'a mut dyn OnchainWalletTrait>,
+	/// Used instead of an address from `onchain_wallet`.
+	onchain_address: Option<bitcoin::Address>,
 
 	amount: Option<Amount>,
 	label: Option<String>,
@@ -252,6 +255,7 @@ impl<'a> BarkBip321UriBuilder<'a> {
 		Self {
 			wallet,
 			onchain_wallet: None,
+			onchain_address: None,
 
 			amount: None,
 			label: None,
@@ -306,6 +310,18 @@ impl<'a> BarkBip321UriBuilder<'a> {
 		self
 	}
 
+	/// Include `address` as the onchain destination, for a caller whose
+	/// onchain wallet is not an [OnchainWalletTrait]. It takes precedence over
+	/// [`onchain_wallet`](Self::onchain_wallet), and it must belong to the
+	/// wallet's network.
+	///
+	/// Setting this will also set the flag to include an onchain address.
+	pub fn onchain_address(mut self, address: bitcoin::Address) -> Self {
+		self.onchain_address = Some(address);
+		self.onchain = true;
+		self
+	}
+
 	/// Include an Ark address destination in the URI.
 	///
 	/// They are enabled by default.
@@ -326,7 +342,25 @@ impl<'a> BarkBip321UriBuilder<'a> {
 	}
 
 	/// Consume the builder, generate addresses/invoices, and return the URI.
+	///
+	/// Fails before deriving an address or registering an invoice when the URI
+	/// would have no destination, or when the onchain address is invalid.
 	pub async fn build(self) -> anyhow::Result<BarkBip321Uri> {
+		let network = self.wallet.network().await?;
+
+		let onchain = self.onchain
+			&& (self.onchain_address.is_some() || self.onchain_wallet.is_some());
+		let bolt11 = self.bolt11 && self.amount.is_some();
+		if !self.ark && !bolt11 && !onchain {
+			bail!("the URI would have no destination: include ark, or lightning with an amount, \
+				or an onchain address");
+		}
+		if let Some(address) = &self.onchain_address {
+			if !address.as_unchecked().is_valid_for_network(network) {
+				bail!("bitcoin address is not valid on {}", network);
+			}
+		}
+
 		let mut uri = BarkBip321Uri::new();
 
 		if let Some(amount) = self.amount {
@@ -342,12 +376,16 @@ impl<'a> BarkBip321UriBuilder<'a> {
 			uri.set_message(message);
 		}
 
-		if self.onchain {
-			if let Some(onchain) = self.onchain_wallet {
-				let address = onchain.address().await
-					.context("failed to get onchain address")?;
+		if onchain {
+			let address = match (self.onchain_address, self.onchain_wallet) {
+				(Some(address), _) => Some(address),
+				(None, Some(onchain)) => Some(onchain.address().await
+					.context("failed to get onchain address")?),
+				(None, None) => None,
+			};
+			if let Some(address) = address {
 				// As per BIP 321, onchain addresses are only supported on mainnet.
-				if self.wallet.network().await? == Network::Bitcoin {
+				if network == Network::Bitcoin {
 					uri.set_address(address.into_unchecked())
 						.context("failed to set address")?;
 				} else {
@@ -374,8 +412,7 @@ impl<'a> BarkBip321UriBuilder<'a> {
 			}
 		}
 
-		let res = uri.validate();
-		debug_assert!(res.is_ok());
+		uri.validate().context("invalid BIP 321 URI")?;
 
 		Ok(uri)
 	}
@@ -619,6 +656,17 @@ impl Wallet {
 			return Ok(Self::details_for_bitcoin_address(&address, network).into());
 		}
 
+		// Money Badger merchant QR (South Africa). This comes before the
+		// output script attempt: a ten-digit Scan to Pay code is also
+		// valid hex, and the merchant reading is the useful one.
+		if let Some((lnurl, merchant)) = crate::money_badger::lnurl_for_merchant_qr(network, payment_str) {
+			if let Some(details) = Self::details_for_lnurl(&lnurl) {
+				let mut request = PaymentRequest::from(details);
+				request.message = Some(merchant.to_string());
+				return Ok(request);
+			}
+		}
+
 		// Hex-encoded output script
 		if let Ok(script) = bitcoin::ScriptBuf::from_hex(payment_str) {
 			return Ok(Self::details_for_output_script(&script).into());
@@ -678,8 +726,8 @@ impl Wallet {
 	///
 	/// Accepts any format supported by the wallet: BIP 321 URIs, `lightning:`
 	/// URIs, BOLT11 invoices, BOLT12 offers, lightning addresses, LNURL-pay
-	/// links, LUD-17 `lnurlp://` URIs, hex output scripts, bare bitcoin
-	/// addresses, and ark addresses.
+	/// links, LUD-17 `lnurlp://` URIs, bare bitcoin addresses, ark addresses,
+	/// Money Badger merchant QRs, and hex output scripts.
 	///
 	/// Formats are attempted in this order:
 	/// 1. `lightning:` URI (the payload must be a BOLT11 invoice, a BOLT12
@@ -692,7 +740,8 @@ impl Wallet {
 	/// 7. LUD-17 `lnurlp://` scheme URI
 	/// 8. Ark address
 	/// 9. Bare bitcoin address
-	/// 10. Hex-encoded output script
+	/// 10. Money Badger merchant QR (becomes an LNURL-pay link)
+	/// 11. Hex-encoded output script
 	///
 	/// Returns a [`PaymentRequest`] with one or more [`AvailablePaymentMethod`]
 	/// the caller can present to the user. Returns an error if no valid payment
@@ -712,6 +761,9 @@ impl Wallet {
 	/// Estimate fees for a single payment option.
 	///
 	/// Returns a [`FeeEstimate`] for the given [`AvailablePaymentMethod`] and amount.
+	///
+	/// A bitcoin address of another network is refused, as
+	/// [`Self::send_payment`] would refuse to pay it.
 	pub async fn estimate_payment_fee(&self, option: &AvailablePaymentMethod, amount: Amount)
 		-> anyhow::Result<FeeEstimate>
 	{
@@ -721,8 +773,11 @@ impl Wallet {
 			PaymentMethod::LightningAddress(_) => self.estimate_lightning_send_fee(amount).await,
 			PaymentMethod::Lnurl(_) => self.estimate_lightning_send_fee(amount).await,
 			PaymentMethod::Bitcoin(address) => {
-				let addr = address.assume_checked_ref();
-				self.estimate_send_onchain(addr, amount).await
+				let network = self.network().await?;
+				let addr = address.clone()
+					.require_network(network)
+					.with_context(|| format!("bitcoin address is not valid on {}", network))?;
+				self.estimate_send_onchain(&addr, amount).await
 			},
 			PaymentMethod::Ark(_) => self.estimate_arkoor_payment_fee(amount).await,
 			PaymentMethod::OutputScript(_) => bail!("Sending to output scripts is not supported yet"),
@@ -1081,6 +1136,41 @@ mod test {
 		assert_eq!(url("lnurlp://"), None);
 		// A multi-byte character across the scheme boundary is not a match.
 		assert_eq!(url("lnurlp:/€x"), None);
+	}
+
+	/// A mainnet address in a regtest wallet is refused before anything is
+	/// estimated, as paying it would be.
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn estimate_payment_fee_refuses_an_address_of_another_network() {
+		let (wallet, _conn) = Wallet::offline_for_test().await;
+		let address = bitcoin::Address::from_str(ONCHAIN_ADDRESS).unwrap();
+		let option = AvailablePaymentMethod { method: PaymentMethod::Bitcoin(address), errors: vec![] };
+
+		let err = wallet.estimate_payment_fee(&option, Amount::from_sat(10_000)).await.unwrap_err();
+		assert!(format!("{:#}", err).contains("not valid on regtest"), "{:#}", err);
+	}
+
+	/// A caller's onchain address goes in a `tb=` parameter off mainnet, one
+	/// of another network is refused, and a URI without a destination is an
+	/// error rather than a panic.
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn bip321_uri_takes_an_onchain_address() {
+		const REGTEST_ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+		let (mut wallet, _conn) = Wallet::offline_for_test().await;
+		let regtest = bitcoin::Address::from_str(REGTEST_ADDRESS).unwrap().assume_checked();
+		let mainnet = bitcoin::Address::from_str(ONCHAIN_ADDRESS).unwrap().assume_checked();
+
+		let uri = wallet.bip321_uri().disable_all().onchain_address(regtest).build().await.unwrap();
+		assert_eq!(uri.to_string(), format!("bitcoin:?tb={}", REGTEST_ADDRESS));
+
+		let err = wallet.bip321_uri().disable_all().onchain_address(mainnet).build().await.unwrap_err();
+		assert!(err.to_string().contains("not valid on regtest"), "{:#}", err);
+
+		// Lightning without an amount adds nothing.
+		let err = wallet.bip321_uri().disable_all().lightning_bolt11(true).build().await.unwrap_err();
+		assert!(err.to_string().contains("no destination"), "{:#}", err);
 	}
 
 	/// The upper-cased URI must parse back to an equal URI, which only holds

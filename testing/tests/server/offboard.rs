@@ -59,7 +59,7 @@ async fn offboard_validates_requests_and_replays_retries() {
 	// provides the vtxos and their keys; the test talks to the server itself.
 	// Manual sync stops the wallet from spending its coins on CPFPs for the exits the test mines.
 	let wallet = ctx.bark_sdk("bark", &srv)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.funded(btc(5))
 		.create().await;
 	let mut rpc = srv.get_public_rpc().await;
@@ -647,14 +647,17 @@ async fn offboard_refuses_vtxos_used_elsewhere() {
 	// The refused request left vtxo_c free.
 	rpc.prepare_offboard(prepare(sat(119_000), &[(vtxo_c, &key_c)])).await.unwrap();
 
-	// The session's vtxos can't be spent by an arkoor
-	let address = wallet.new_address().await.unwrap();
-	let err = locker.send_arkoor_payment(&address, sat(50_000)).await.unwrap_err();
-	assert!(format!("{err:#}").contains("already locked"), "{err:#}");
-
 	// The session's vtxos can't join a round
 	let err = locker.refresh_vtxos_delegated([vtxo_a]).await.err().expect("vtxo_a is in a session");
 	assert!(format!("{err:#}").contains("in flight"), "{err:#}");
+
+	// The session's vtxos can't be spent by an arkoor either. The server names
+	// them as in flight, so the send stays pending until the session ends.
+	let address = wallet.new_address().await.unwrap();
+	let send = locker.send_arkoor_payment(&address, sat(50_000));
+	assert!(tokio::time::timeout(Duration::from_secs(3), send).await.is_err(),
+		"an arkoor send of the session's vtxos should wait for the session");
+	assert_eq!(locker.pending_arkoor_sends().await.unwrap().len(), 1);
 
 	// A spent vtxo can't be offboarded
 	spender.send_arkoor_payment(&address, sat(50_000)).await.unwrap();

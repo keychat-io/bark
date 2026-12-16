@@ -242,7 +242,7 @@ pub(crate) async fn start_arkoor_send(
 
 	let (change_keypair, change_key_index) = wallet.peek_next_keypair().await
 		.context("failed to derive arkoor change keypair")?;
-	if destination.policy().user_pubkey() == change_keypair.public_key() {
+	if destination.policy().user_pubkey() == Some(change_keypair.public_key()) {
 		bail!("Cannot create arkoor to same address as change");
 	}
 	wallet.inner.db.store_vtxo_key(change_key_index, change_keypair.public_key()).await
@@ -309,10 +309,13 @@ async fn run_cosign(wallet: &Wallet, send: &ArkoorSend) -> Result<Progress, Adva
 		dest, inputs, change_keypair, send.change_pieces.clone(),
 	).await.retry_unless_rejected()?;
 
+	// Record the destination VTXOs on the movement now, before registration
+	// and delivery. The checkpoint drops them when the send finalizes.
 	let initial_update = MovementUpdate::new()
 		.intended_and_effective_balance(neg_amount)
 		.consumed_vtxos(&arkoor.inputs)
-		.sent_to([MovementDestination::ark(send.destination.clone(), send.amount)]);
+		.sent_to([MovementDestination::ark(send.destination.clone(), send.amount)])
+		.metadata(ArkoorMovement::metadata(&arkoor.created));
 
 	// The server has cosigned by now, so from here on only retry: the cosign
 	// replays with the same change key and `abort` would release inputs

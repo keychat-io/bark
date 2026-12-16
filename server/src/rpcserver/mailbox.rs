@@ -19,12 +19,12 @@ use crate::rpcserver::macros::badarg;
 /// timing details so we can attribute failures to clock skew.
 fn check_auth_not_expired(auth: &MailboxAuthorization) -> Result<(), tonic::Status> {
 	if auth.is_expired() {
-		let now = chrono::Local::now();
+		let now = jiff::Timestamp::now();
 		let expiry = auth.expiry();
 		slog!(MailboxAuthorizationExpired,
 			expiry,
 			now,
-			late_by_secs: (now - expiry).num_seconds(),
+			late_by_secs: expiry.duration_until(now).as_secs(),
 		);
 		return crate::error::badarg!("mailbox authorization expired").to_status();
 	}
@@ -72,6 +72,16 @@ fn new_mailbox_msg(entry: MailboxEntry) -> protos::mailbox_server::MailboxMessag
 				message: Some(protos::mailbox_server::mailbox_message::Message::RecoveryVtxoIds(
 					protos::mailbox_server::RecoveryVtxoIdsMessage {
 						vtxo_ids: vtxo_ids.into_iter().map(|v| v.to_bytes().to_vec()).collect(),
+					}
+				)),
+				checkpoint: entry.checkpoint.into(),
+			}
+		},
+		MailboxPayload::BoardVtxoCreated { vtxo_id } => {
+			protos::mailbox_server::MailboxMessage {
+				message: Some(protos::mailbox_server::mailbox_message::Message::BoardVtxoCreated(
+					protos::mailbox_server::BoardVtxoCreatedMessage {
+						vtxo_id: vtxo_id.to_bytes().to_vec(),
 					}
 				)),
 				checkpoint: entry.checkpoint.into(),
@@ -132,9 +142,11 @@ impl rpc::server::MailboxService for crate::Server {
 
 		let blinded_mailbox_id = BlindedMailboxIdentifier::from_bytes(&req.blinded_id.as_slice())?;
 		// should all have same pubkey
-		let vtxo_pubkey = vtxos[0].user_pubkey();
-		if !vtxos.iter().skip(1).all(|v| v.user_pubkey() == vtxo_pubkey) {
-			self::badarg!("all vtxos should share vtxo pubkey when mailbox is provided");
+		let Some(vtxo_pubkey) = vtxos[0].user_pubkey() else {
+			self::badarg!("VTXO {} has unsupported policy", vtxos[0].id());
+		};
+		if !vtxos.iter().skip(1).all(|v| v.user_pubkey() == Some(vtxo_pubkey)) {
+			self::badarg!("all vtxos should share VTXO pubkey when mailbox is provided");
 		}
 
 		// The blinded id is peer-controlled. An attacker that submits a
@@ -157,7 +169,7 @@ impl rpc::server::MailboxService for crate::Server {
 		let stored = self.db.read(async |t| t.get_user_vtxos_by_id(&vtxo_ids).await)
 			.await.to_status()?;
 		for stored in &stored {
-			if stored.vtxo.user_pubkey() != vtxo_pubkey {
+			if stored.vtxo.user_pubkey() != Some(vtxo_pubkey) {
 				self::badarg!("vtxo {} doesn't belong to the provided vtxo pubkey", stored.vtxo_id);
 			}
 		}
@@ -190,6 +202,7 @@ impl rpc::server::MailboxService for crate::Server {
 
 		let mailbox_id = MailboxIdentifier::deserialize(req.mailbox_id.as_slice())
 			.badarg("invalid mailbox id")?;
+		self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
 		let auth_bytes = req.authorization.badarg("mailbox authorization required")?;
 		let auth = MailboxAuthorization::deserialize(auth_bytes.as_slice())
 			.badarg("invalid mailbox authorization")?;
@@ -231,6 +244,7 @@ impl rpc::server::MailboxService for crate::Server {
 
 		let mailbox_id = MailboxIdentifier::deserialize(req.mailbox_id.as_slice())
 			.badarg("invalid mailbox id")?;
+		self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
 		let auth_bytes = req.authorization.badarg("mailbox authorization required")?;
 		let auth = MailboxAuthorization::deserialize(auth_bytes.as_slice())
 			.badarg("invalid mailbox authorization")?;
@@ -320,6 +334,7 @@ impl rpc::server::MailboxService for crate::Server {
 
 		let mailbox_id = MailboxIdentifier::deserialize(req.mailbox_id.as_slice())
 			.badarg("invalid mailbox id")?;
+		self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
 
 		let auth_bytes = req.authorization.badarg("mailbox authorization required")?;
 		let auth = MailboxAuthorization::deserialize(auth_bytes.as_slice())

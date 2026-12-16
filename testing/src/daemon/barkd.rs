@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use bitcoin::{Amount, Network};
 use bitcoin::secp256k1::rand::{self, RngCore};
-use chrono::{DateTime, Utc};
 use log::info;
 use tokio::process::Command;
 
@@ -177,10 +176,8 @@ impl Barkd {
 		mnemonic: Option<String>,
 		birthday_height: Option<u32>,
 	) -> anyhow::Result<()> {
-		#[allow(deprecated)]
 		let req = CreateWalletRequest {
 			ark_server: None,
-			ark_server_access_token: None,
 			chain_source: None,
 			mnemonic,
 			network: BarkNetwork::Regtest,
@@ -198,7 +195,6 @@ impl Barkd {
 	///
 	/// Fills in the Ark server and chain source the harness holds privately.
 	/// Modify a field to exercise a create-time config option.
-	#[allow(deprecated)]
 	pub fn create_wallet_request(&self) -> CreateWalletRequest {
 		let chain_source = match &self.inner.chain_source {
 			BarkdChainSource::Esplora(url) => ChainSourceConfig::Esplora { url: url.clone() },
@@ -212,7 +208,6 @@ impl Barkd {
 
 		CreateWalletRequest {
 			ark_server: Some(self.inner.ark_server_url.clone()),
-			ark_server_access_token: None,
 			chain_source: Some(chain_source),
 			mnemonic: None,
 			network: BarkNetwork::Regtest,
@@ -377,11 +372,12 @@ impl Barkd {
 	///
 	/// Unlike [`notification_websocket`](Self::notification_websocket), the
 	/// long-poll endpoint reads from a server-side buffer, so notifications
-	/// emitted before the request arrived can still be retrieved by omitting
-	/// `since` (or using a timestamp from before the event).
-	pub async fn wait_notification(&self, since: Option<DateTime<Utc>>) -> WaitNotificationResponse {
+	/// emitted before the request arrived can still be retrieved by passing a
+	/// `since` from before the event. Without `since`, the server waits for
+	/// notifications after the request arrives.
+	pub async fn wait_notification(&self, since: Option<jiff::Timestamp>) -> WaitNotificationResponse {
 		let config = self.client_config();
-		notifications_api::wait_notification(&config, since.map(|t| t.fixed_offset())).await
+		notifications_api::wait_notification(&config, since.map(|t| t.to_string())).await
 			.expect("barkd wait_notification failed")
 	}
 
@@ -508,12 +504,17 @@ impl Barkd {
 	/// Board the specified amount into Ark.
 	pub async fn board_amount(&self, amount: Amount) -> PendingBoardInfo {
 		tokio::time::sleep(Duration::from_millis(500)).await;
-		info!("{}: Boarding {} via REST", self.name, amount);
-		let config = self.client_config();
-		let ret = boards_api::board_amount(&config, BoardRequest { amount_sat: amount.to_sat() }).await
-			.expect("barkd board_amount failed");
+		let ret = self.try_board_amount(amount).await.expect("barkd board_amount failed");
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		ret
+	}
+
+	/// Board the specified amount, surfacing the REST error if it fails.
+	pub async fn try_board_amount(&self, amount: Amount) -> anyhow::Result<PendingBoardInfo> {
+		info!("{}: Boarding {} via REST", self.name, amount);
+		let config = self.client_config();
+		boards_api::board_amount(&config, BoardRequest { amount_sat: amount.to_sat() }).await
+			.map_err(|e| anyhow::anyhow!("barkd board_amount failed: {}", rest_error(e)))
 	}
 
 	/// Return all pending boards (funding transactions not yet confirmed).

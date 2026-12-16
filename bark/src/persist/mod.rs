@@ -33,7 +33,6 @@ use anyhow::Context;
 use bitcoin::bip32::Fingerprint;
 use bitcoin::{Amount, Transaction, Txid};
 use bitcoin::secp256k1::PublicKey;
-use chrono::DateTime;
 use lightning_invoice::Bolt11Invoice;
 #[cfg(feature = "onchain-bdk")]
 use bdk_wallet::ChangeSet;
@@ -46,7 +45,8 @@ use crate::WalletProperties;
 use crate::actions::{WalletActionCheckpoint, WalletActionId};
 use crate::exit::{ExitTxOrigin, ExitStateKind};
 use crate::persist::models::{
-	PaidInvoice, RoundStateId, SettledLightningReceive, StoredExit, StoredRoundState, Unlocked,
+	PaidInvoice, RoundStateId, SettledLightningReceive, StoredBoard, StoredExit, StoredRoundState,
+	Unlocked,
 };
 use crate::movement::{Movement, MovementId, MovementStatus, MovementSubsystem, PaymentMethod};
 use crate::movement::update::MovementUpdate;
@@ -200,7 +200,7 @@ pub trait BarkPersister: Send + Sync + 'static {
 	async fn create_new_movement(&self,
 		status: MovementStatus,
 		subsystem: &MovementSubsystem,
-		time: DateTime<chrono::Local>,
+		time: jiff::Timestamp,
 		action_id: Option<&str>,
 	) -> anyhow::Result<MovementId>;
 
@@ -218,7 +218,7 @@ pub trait BarkPersister: Send + Sync + 'static {
 	async fn get_or_create_movement_for_action(
 		&self,
 		subsystem: &MovementSubsystem,
-		time: DateTime<chrono::Local>,
+		time: jiff::Timestamp,
 		action_id: &str,
 		update: MovementUpdate,
 	) -> anyhow::Result<(MovementId, bool)>;
@@ -616,6 +616,12 @@ pub trait BarkPersister: Send + Sync + 'static {
 		&self,
 		id: &WalletActionId,
 	) -> anyhow::Result<()>;
+
+	/// Store a board. No-op if a board with the same action id exists.
+	async fn store_board(&self, board: &StoredBoard) -> anyhow::Result<()>;
+
+	/// Fetch the board of a board action.
+	async fn get_board(&self, action_id: &WalletActionId) -> anyhow::Result<Option<StoredBoard>>;
 
 	/// Record a settled outgoing lightning send.
 	///

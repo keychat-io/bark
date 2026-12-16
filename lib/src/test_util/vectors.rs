@@ -16,7 +16,7 @@ use bitcoin_ext::{BlockDelta, BlockHeight};
 use crate::{musig, Vtxo, VtxoPolicy, VtxoRequest, SECP};
 use crate::arkoor::ArkoorDestination;
 use crate::arkoor::package::ArkoorPackageBuilder;
-use crate::board::BoardBuilder;
+use crate::board::legacy::BoardBuilder;
 use crate::encode::ProtocolEncoding;
 use crate::lightning::PaymentHash;
 use crate::tree::signed::{UnlockHash, UnlockPreimage, VtxoLeafSpec, VtxoTreeSpec};
@@ -155,7 +155,7 @@ pub fn generate_vtxo_vectors() -> VtxoTestVectors {
 			fee,
 			anchor_point,
 			*builder.user_pub_nonce(),
-		).server_cosign(&server_key)
+		).unwrap().server_cosign(&server_key)
 	};
 
 	assert!(builder.verify_cosign_response(&board_cosign));
@@ -283,7 +283,7 @@ pub fn generate_vtxo_vectors() -> VtxoTestVectors {
 		expiry_height,
 		exit_delta,
 		vec![server_cosign_key.public_key()],
-	);
+	).unwrap();
 	let round_tx = Transaction {
 		version: Version::TWO,
 		lock_time: LockTime::ZERO,

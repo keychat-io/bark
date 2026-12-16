@@ -103,7 +103,10 @@ struct Cli {
 #[derive(clap::Args)]
 struct CreateOpts {
 	/// Force re-create the wallet even if it already exists.
-	/// Any funds in the old wallet will be lost
+	/// Any funds in the old wallet will be lost.
+	///
+	/// With this flag, the wallet is also created when the Ark server
+	/// cannot be reached.
 	#[arg(long)]
 	force: bool,
 
@@ -121,7 +124,8 @@ struct CreateOpts {
 	mutinynet: bool,
 
 	/// Recover a wallet with an existing mnemonic.
-	/// This currently only works for on-chain funds.
+	/// This recovers the on-chain funds, and the VTXOs that the Ark server
+	/// reports for the mnemonic.
 	#[arg(long)]
 	mnemonic: Option<bip39::Mnemonic>,
 
@@ -135,13 +139,15 @@ struct CreateOpts {
 
 	/// The address of the Esplora HTTP server to use.
 	///
-	/// Either this or the `bitcoind_address` field has to be provided.
+	/// Either this or `--bitcoind` has to be provided, unless the network has a
+	/// default chain source (mainnet, signet and mutinynet).
 	#[arg(long)]
 	esplora: Option<String>,
 
 	/// The address of the bitcoind RPC server to use.
 	///
-	/// Either this or the `esplora_address` field has to be provided.
+	/// Either this or `--esplora` has to be provided, unless the network has a
+	/// default chain source (mainnet, signet and mutinynet).
 	#[arg(long)]
 	bitcoind: Option<String>,
 
@@ -234,8 +240,9 @@ enum PaymentMethodArg {
 enum Command {
 	/// Create a new wallet
 	///
-	/// Configuration will pass in default values when --signet is used, but will
-	/// require full configuration for regtest
+	/// Configuration will pass in default values when --mainnet or --signet is used
+	/// (--mutinynet only has a default chain source), but will require full
+	/// configuration for regtest
 	#[command()]
 	Create(CreateOpts),
 
@@ -387,7 +394,6 @@ enum Command {
 	},
 
 	/// Send money from your vtxo's to an onchain address
-	/// This method requires to wait for a round
 	#[command()]
 	SendOnchain {
 		/// The bitcoin address to which money will be sent
@@ -399,7 +405,6 @@ enum Command {
 	},
 
 	/// Turn VTXOs into UTXOs
-	/// This command sends
 	#[command()]
 	Offboard {
 		/// Optional address to receive offboarded VTXOs. If no address is provided, one will be
@@ -410,7 +415,7 @@ enum Command {
 		/// Either this or --all should be provided
 		#[arg(long = "vtxo", value_name = "VTXO_ID")]
 		vtxos: Option<Vec<String>>,
-		/// Whether or not all VTXOs should be offboarded. Either this or --vtxos should be provided
+		/// Whether or not all VTXOs should be offboarded. Either this or --vtxo should be provided
 		#[arg(long)]
 		all: bool,
 	},
@@ -468,10 +473,8 @@ fn create_opts_to_request(opts: CreateOpts) -> anyhow::Result<models::CreateWall
 		(Some(_), Some(_)) => bail!("provide either --esplora or --bitcoind, not both"),
 	};
 
-	#[allow(deprecated)]
 	Ok(models::CreateWalletRequest {
 		ark_server: opts.ark,
-		ark_server_access_token: None,
 		chain_source,
 		mnemonic: opts.mnemonic.map(|m| m.to_string()),
 		network,
@@ -689,7 +692,7 @@ async fn execute_command(command: Command, config: &Configuration) -> anyhow::Re
 					let req = models::OffboardAllRequest { address };
 					wallet_api::offboard_all(config, req).await.rest()?
 				},
-				_ => bail!("Either --vtxos or --all argument must be provided to offboard"),
+				_ => bail!("Either --vtxo or --all argument must be provided to offboard"),
 			};
 			output_json(&resp);
 		},
@@ -701,9 +704,9 @@ async fn execute_command(command: Command, config: &Configuration) -> anyhow::Re
 		Command::Watch => {
 			// Only notifications from now on, like the in-process watch. The
 			// `since` bound is exclusive, so none is printed twice.
-			let mut since = chrono::Utc::now();
+			let mut since = jiff::Timestamp::now();
 			loop {
-				let resp = notifications_api::wait_notification(config, Some(since.fixed_offset()))
+				let resp = notifications_api::wait_notification(config, Some(since.to_string()))
 					.await.rest()?;
 				for notification in &resp.notifications {
 					output_json(notification);
@@ -729,7 +732,7 @@ async fn expiring_vtxo_ids(
 		.into_iter()
 		.filter(|v| {
 			matches!(v.state, VtxoStateInfo::Spendable)
-				&& v.vtxo.expiry_height < tip + threshold
+				&& v.vtxo.expiry_height <= tip + threshold
 		})
 		.map(|v| v.vtxo.id.to_string())
 		.collect())

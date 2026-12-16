@@ -2,7 +2,7 @@
 //!
 //! This module provides reusable filters to select subsets of wallet VTXOs for various workflows.
 //! The primary interface to facilitate this is the [FilterVtxos] trait, which is accepted by
-//! methods such as [Wallet::vtxos_with] and [Wallet::inround_vtxos_with] to filter VTXOs based on
+//! methods such as [Wallet::vtxos_with] and [Wallet::spendable_vtxos_with] to filter VTXOs based on
 //! custom logic or ready-made builders.
 //!
 //! Provided filters:
@@ -55,7 +55,7 @@
 //!
 //! See also:
 //! - [Wallet::vtxos_with]
-//! - [Wallet::inround_vtxos_with]
+//! - [Wallet::spendable_vtxos_with]
 //!
 //! The intent is to allow users to filter VTXOs based on different parameters.
 
@@ -79,6 +79,22 @@ use crate::exit::progress::util::estimate_exit_cost;
 use crate::vtxo::state::{VtxoStateKind, WalletVtxo};
 
 const SOFT_REFRESH_EXPIRY_THRESHOLD: BlockDelta = BlockDelta::new(28);
+
+/// The first height at which a VTXO expiring at `expiry` is within `threshold`
+/// blocks of its expiry, and so must be refreshed.
+pub(crate) fn must_refresh_height(expiry: BlockHeight, threshold: BlockDelta) -> BlockHeight {
+	expiry.saturating_sub(threshold)
+}
+
+pub(crate) fn within_refresh_expiry_window(
+	tip: BlockHeight,
+	expiry: BlockHeight,
+	threshold: BlockDelta,
+	inclusive: bool,
+) -> bool {
+	let first_height = must_refresh_height(expiry, threshold);
+	if inclusive { tip >= first_height } else { tip > first_height }
+}
 
 /// Trait needed to be implemented to filter wallet VTXOs.
 ///
@@ -263,8 +279,6 @@ enum InnerRefreshStrategy {
 	/// Same as [InnerRefreshStrategy::ShouldRefreshInclusive], but it excludes VTXOs that meet the
 	/// [InnerRefreshStrategy::MustRefresh] criteria.
 	ShouldRefreshExclusive,
-	/// If any VTXOs _MUST_ be refreshed, then both _MUST_ and _SHOULD_ VTXOs will be included.
-	ShouldRefreshIfMustRefresh,
 }
 
 /// Strategy to select VTXOs that need proactive refreshing.
@@ -279,12 +293,9 @@ enum InnerRefreshStrategy {
 ///   (e.g., approaching expiry thresholds or uneconomical unilateral exit).
 /// - [RefreshStrategy::should_refresh_exclusive]: same as [RefreshStrategy::should_refresh], but
 ///   excludes VTXOs that meet the [RefreshStrategy::must_refresh] criteria.
-/// - [RefreshStrategy::should_refresh_if_must]: same as [RefreshStrategy::should_refresh], but
-///   only keeps the _SHOULD_ VTXOs if at least one VTXO meets the _MUST_ criteria.
 ///
 /// Notes:
 /// - This type implements [FilterVtxos], so it can be passed directly to [`Wallet::vtxos_with`].
-/// - Calling [FilterVtxos::matches] on `RefreshStrategy::should_refresh_if_must` is invalid.
 pub struct RefreshStrategy<'a> {
 	inner: InnerRefreshStrategy,
 	tip: BlockHeight,
@@ -388,18 +399,6 @@ impl<'a> RefreshStrategy<'a> {
 		}
 	}
 
-	/// Similar to calling [RefreshStrategy::must_refresh] and then
-	/// [RefreshStrategy::should_refresh_exclusive], but it only keeps the _SHOULD_ VTXOs if at
-	/// least one VTXO meets the _MUST_ criteria.
-	pub fn should_refresh_if_must(wallet: &'a Wallet, tip: BlockHeight, fee_rate: FeeRate) -> Self {
-		Self {
-			inner: InnerRefreshStrategy::ShouldRefreshIfMustRefresh,
-			tip,
-			wallet,
-			fee_rate,
-		}
-	}
-
 	/// Returns the `max_vtxo_exit_depth` advertised by the server, or `None` if the wallet
 	/// has no active server connection.
 	async fn server_max_arkoor_depth(&self) -> anyhow::Result<Option<u16>> {
@@ -419,7 +418,11 @@ impl<'a> RefreshStrategy<'a> {
 
 		// Check if the VTXO's expiry height is within the refresh threshold.
 		let threshold = self.wallet.config().vtxo_refresh_expiry_threshold;
-		if self.tip > vtxo.expiry_height().saturating_sub(threshold) {
+		// External scheduling keeps Keychat's strict window, which is also the
+		// cutoff for authorizing the scheduled fee quote at threshold - 1.
+		if within_refresh_expiry_window(self.tip, vtxo.expiry_height(), threshold,
+			self.wallet.config().daemon_auto_refresh)
+		{
 			debug!("VTXO {} is about to expire soon, must be refreshed", vtxo.id());
 			return Ok(true);
 		}
@@ -449,7 +452,9 @@ impl<'a> RefreshStrategy<'a> {
 		// Check if the VTXO's expiry height is within the refresh threshold.
 		let soft_threshold = self.wallet.config().vtxo_refresh_expiry_threshold
 			+ SOFT_REFRESH_EXPIRY_THRESHOLD;
-		if self.tip > vtxo.expiry_height().saturating_sub(soft_threshold) {
+		if within_refresh_expiry_window(self.tip, vtxo.expiry_height(), soft_threshold,
+			self.wallet.config().daemon_auto_refresh)
+		{
 			warn!("VTXO {} is about to expire, should be refreshed on next opportunity",
 				vtxo.id(),
 			);
@@ -489,49 +494,7 @@ impl FilterVtxos for RefreshStrategy<'_> {
 				!self.check_must_refresh(vtxo).await? &&
 				self.check_should_refresh_depth(vtxo).await?
 			),
-			InnerRefreshStrategy::ShouldRefreshIfMustRefresh =>
-				bail!("FilterVtxos::matches called on RefreshStrategy::should_refresh_if_must"),
 		}
-	}
-
-	async fn filter_vtxos<V: Borrow<WalletVtxo> + Send>(
-		&self,
-		vtxos: &mut Vec<V>,
-	) -> anyhow::Result<()> {
-		match self.inner {
-			InnerRefreshStrategy::ShouldRefreshIfMustRefresh => {
-				let mut must_refresh = false;
-				for i in (0..vtxos.len()).rev() {
-					let keep = {
-						let vtxo = vtxos[i].borrow();
-						let is_must = self.check_must_refresh(vtxo).await?;
-						if is_must {
-							must_refresh = true;
-							true
-						} else {
-							self.check_should_refresh_depth(vtxo).await?
-						}
-					};
-					if !keep {
-						vtxos.swap_remove(i);
-					}
-				}
-				// We can safely clear the container since we should only keep the should-refresh
-				// vtxos if we found at least one must-refresh vtxo.
-				if !must_refresh {
-					vtxos.clear();
-				}
-			},
-			_ => {
-				for i in (0..vtxos.len()).rev() {
-					let vtxo = vtxos[i].borrow();
-					if !self.matches(vtxo).await? {
-						vtxos.swap_remove(i);
-					}
-				}
-			},
-		}
-		Ok(())
 	}
 }
 
@@ -540,5 +503,31 @@ impl FilterVtxos for RefreshStrategy<'_> {
 impl FilterVtxos for VtxoStateKind {
 	async fn matches(&self, vtxo: &WalletVtxo) -> anyhow::Result<bool> {
 	    Ok(vtxo.state.kind() == *self)
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn must_refresh_starts_when_threshold_blocks_are_left() {
+		let expiry = BlockHeight::new(1000);
+		assert_eq!(must_refresh_height(expiry, BlockDelta::new(24)), BlockHeight::new(976));
+	}
+
+	#[test]
+	fn externally_scheduled_refresh_starts_at_287_blocks_remaining() {
+		let expiry = BlockHeight::new(1000);
+		let threshold = BlockDelta::new(288);
+		assert!(within_refresh_expiry_window(BlockHeight::new(712), expiry, threshold, true));
+		assert!(!within_refresh_expiry_window(BlockHeight::new(712), expiry, threshold, false));
+		assert!(within_refresh_expiry_window(BlockHeight::new(713), expiry, threshold, false));
+	}
+
+	#[test]
+	fn must_refresh_height_does_not_underflow_below_the_threshold() {
+		let expiry = BlockHeight::new(10);
+		assert_eq!(must_refresh_height(expiry, BlockDelta::new(24)), BlockHeight::new(0));
 	}
 }

@@ -216,7 +216,7 @@ mod tests {
 					name: Subsystem::ROUND.as_name().into(),
 					kind: RoundMovement::Refresh.to_string(),
 				},
-				chrono::Local::now(),
+				jiff::Timestamp::now(),
 				None,
 			)
 			.await
@@ -225,7 +225,7 @@ mod tests {
 		MovementUpdate::new()
 			.consumed_vtxos([&VTXO_VECTORS.board_vtxo])
 			.fee(Amount::from_sat(20))
-			.apply_to(&mut movement, chrono::Local::now());
+			.apply_to(&mut movement, jiff::Timestamp::now());
 		db.update_movement(&movement).await.unwrap();
 		id
 	}
@@ -467,7 +467,7 @@ mod tests {
 				name: Subsystem::ROUND.as_name().into(),
 				kind: RoundMovement::Refresh.to_string(),
 			},
-			chrono::Local::now(),
+			jiff::Timestamp::now(),
 			None,
 		)
 		.await

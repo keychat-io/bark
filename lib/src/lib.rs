@@ -79,6 +79,12 @@ pub struct ArkInfo {
 	pub max_user_invoice_cltv_delta: BlockDelta,
 	/// Minimum amount for a board the server will cosign
 	pub min_board_amount: Amount,
+	/// The largest board vtxo amount the server cosigns. Zero means boards are
+	/// disabled.
+	///
+	/// It tells users what the server refuses. Clients don't need to enforce
+	/// it, the server does.
+	pub max_board_amount: Option<Amount>,
 
 	/// The number of blocks a VTXO lives before it expires.
 	///
@@ -103,6 +109,12 @@ pub struct ArkInfo {
 
 	/// The maximum number of outputs of a single round participation
 	pub max_round_participation_outputs: usize,
+	/// The maximum number of input VTXOs of one round participation, if the
+	/// server advertises it.
+	pub max_round_participation_inputs: Option<usize>,
+	/// The most the outputs of one round participation may add up to, if the
+	/// server sets a limit. Zero means round participation is disabled.
+	pub max_round_amount: Option<Amount>,
 
 	/// Indicates whether the Ark server requires clients to either
 	/// provide a VTXO ownership proof, or a lightning receive token

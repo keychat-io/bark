@@ -1,7 +1,7 @@
 services:
   bitcoind:
     image:
-      bitcoin/bitcoin:30.0
+      bitcoin/bitcoin:32.1
     command: [
       "bitcoind",
       "-regtest",
@@ -22,11 +22,6 @@ services:
       ]
     volumes:
       - bitcoind:/home/bitcoin/.bitcoin
-    develop:
-      watch:
-        - action: sync+restart
-          path: ./contrib/config/
-          target: /home/bitcoin/bitcoin.conf
     ports:
       - "18443:18443"
     healthcheck:
@@ -41,6 +36,7 @@ services:
     build:
       context: ../../
       dockerfile: contrib/docker/cln.Dockerfile
+    hostname: cln
     restart: on-failure
     entrypoint: ["/root/cln/start.sh"]
     volumes:
@@ -70,6 +66,8 @@ services:
   bark:
     image:
       docker.io/secondark/bark:latest
+    environment:
+      BARK_REGTEST_SETUP: "1"
     volumes:
       - bark:/root
     depends_on:

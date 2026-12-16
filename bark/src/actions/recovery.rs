@@ -269,7 +269,7 @@ async fn run_xpub(
 ) -> anyhow::Result<Option<(u32, Option<Vec<u8>>)>> {
 	let (mut srv, ark_info) = wallet.require_server().await?;
 
-	let expiry = chrono::Local::now() + std::time::Duration::from_secs(60);
+	let expiry = jiff::Timestamp::now() + std::time::Duration::from_secs(60);
 	let auth = XpubRecoveryAuthorization::new(
 		&wallet.inner.seed.vtxo, ark_info.server_pubkey, expiry,
 	);
@@ -321,7 +321,7 @@ async fn run_xpub(
 		// The index is only trusted once it derives the key of the VTXO.
 		let index = entry.derivation_index;
 		if index >= NB_NORMAL_CHILDREN
-			|| wallet.inner.seed.derive_vtxo_keypair(index).public_key() != vtxo.user_pubkey()
+			|| Some(wallet.inner.seed.derive_vtxo_keypair(index).public_key()) != vtxo.user_pubkey()
 		{
 			warn!("Recovery vtxo {} is not owned by key {index} of our xpub", vtxo.id());
 			report.push_foreign(&vtxo);
@@ -388,7 +388,7 @@ async fn run_scan(
 	holder: &Option<VtxoLockHolder>,
 ) -> anyhow::Result<Option<u64>> {
 	let (mut srv, _) = wallet.require_server().await?;
-	let expiry = chrono::Local::now() + std::time::Duration::from_secs(10 * 60);
+	let expiry = jiff::Timestamp::now() + std::time::Duration::from_secs(10 * 60);
 	let auth = MailboxAuthorization::new(keypair, expiry);
 	let page = read_recovery_page(&mut srv, &auth, checkpoint, report).await?;
 	let candidates = page.candidates.into_iter()

@@ -70,7 +70,7 @@ pub struct ListExitsOpts {
 	transactions: bool,
 
 	/// Also include exits that reached a terminal state: claimed, aborted because the VTXO
-	/// was already spent, or canceled.
+	/// was already spent or swept, or canceled.
 	#[arg(long)]
 	include_finished: bool,
 }
@@ -86,7 +86,7 @@ pub struct StartExitOpts {
 	/// The ID of a VTXO to unilaterally exit, can be specified multiple times.
 	#[arg(long = "vtxo", value_name = "VTXO_ID")]
 	vtxos: Vec<VtxoId>,
-	/// Whether to exit all VTXO's, either this or --vtxo must be specificed
+	/// Whether to exit all VTXO's, either this or --vtxo must be specified
 	#[arg(long)]
 	all: bool,
 }
@@ -279,7 +279,7 @@ pub async fn estimate_exit_fee(
 	config: &Configuration,
 ) -> anyhow::Result<()> {
 	// The endpoint takes the IDs as one comma-separated query param and
-	// omitting it means estimating all spendable VTXOs.
+	// omitting it means estimating the entire wallet.
 	let vtxo_ids = match (opts.vtxos.is_empty(), opts.all) {
 		(false, false) => Some(opts.vtxos.iter()
 			.map(|v| v.to_string()).collect::<Vec<_>>().join(",")),

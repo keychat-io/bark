@@ -5,7 +5,7 @@ fn checkpoint() -> WalletActionCheckpoint {
 	Offboard {
 		recovery_automatic: false,
 		id: "keychat-btc-11111111-1111-4111-8111-111111111111".into(),
-		initiated_at: Some(chrono::Local::now()),
+		initiated_at: Some(jiff::Timestamp::now()),
 		destination: bitcoin::Address::from_str("1BoatSLRHtKNngkdXEeobR76b53LETtpyT").unwrap(),
 		onchain_output_amount: Amount::from_sat(10_000),
 		committed_fee: Amount::from_sat(1_200),
@@ -19,7 +19,7 @@ fn checkpoint() -> WalletActionCheckpoint {
 	}.into()
 }
 
-pub(super) async fn run<A: BarkPersister, B: BarkPersister>(a: &A, b: &B) {
+pub(crate) async fn run<A: BarkPersister, B: BarkPersister>(a: &A, b: &B) {
 	let confirmed = checkpoint();
 	let id = confirmed.id();
 	a.upsert_wallet_action_checkpoint(&id, &confirmed).await.unwrap();

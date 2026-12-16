@@ -31,6 +31,7 @@ use tracing_subscriber::EnvFilter;
 use smallvec::SmallVec;
 use ark::mailbox::MailboxType;
 use ark::VtxoId;
+use ark::vtxo::VtxoPolicyKind;
 use ark::rounds::RoundSeq;
 
 use crate::database::ln::{LightningHtlcSubscriptionStatus, LightningPaymentStatus};
@@ -246,14 +247,11 @@ pub const SERVICE_VERSION: &str = opentelemetry_semantic_conventions::attribute:
 pub const RPC_SYSTEM: &str = opentelemetry_semantic_conventions::attribute::RPC_SYSTEM;
 pub const RPC_SERVICE: &str = opentelemetry_semantic_conventions::attribute::RPC_SERVICE;
 pub const RPC_METHOD: &str = opentelemetry_semantic_conventions::attribute::RPC_METHOD;
-#[deprecated(
-	since = "0.2.4",
-	note = "access tokens are not enforced by the server; this label will be removed",
-)]
-pub const RPC_ACCESS_TOKEN: &str = "rpc.access_token";
 /// Name part of the `x-user-agent` that issued the RPC, bucketed to a small
 /// allowlist to bound metric cardinality (see [bucket_user_agent]).
 pub const USER_AGENT_NAME: &str = opentelemetry_semantic_conventions::attribute::USER_AGENT_NAME;
+/// The policy of the VTXO a metric is about.
+pub const VTXO_POLICY: &str = "vtxo.policy";
 /// The [numeric status code](https://github.com/grpc/grpc/blob/v1.33.2/doc/statuscodes.md)
 /// of the gRPC request.
 pub const RPC_GRPC_STATUS_CODE: &str = opentelemetry_semantic_conventions::attribute::RPC_GRPC_STATUS_CODE;
@@ -466,8 +464,12 @@ struct Metrics {
 	round_output_htlc_send_volume: Counter<u64>,
 	round_output_htlc_recv_counter: Counter<u64>,
 	round_output_htlc_recv_volume: Counter<u64>,
-	unilateral_exit_counter: Counter<u64>,
-	unilateral_exit_volume: Counter<u64>,
+	onchain_exit_counter: Counter<u64>,
+	onchain_exit_volume: Counter<u64>,
+	unilateral_exit_claim_counter: Counter<u64>,
+	unilateral_exit_claim_volume: Counter<u64>,
+	onchain_genesis_tx_counter: Counter<u64>,
+	onchain_genesis_output_counter: Counter<u64>,
 	lightning_payment_sync_counter: Counter<u64>,
 	lightning_routing_budget_utilisation_ppm: Histogram<u64>,
 	lightning_payment_sync_queue_gauge: Gauge<u64>,
@@ -483,6 +485,7 @@ struct Metrics {
 	vtxo_pool_amount_sum_gauge: Gauge<u64>,
 	vtxo_pool_amount_sats_bucket_gauge: Gauge<u64>,
 	frontier_gauge: Gauge<u64>,
+	board_cosign_sessions_gauge: Gauge<u64>,
 	grpc_in_progress_counter: UpDownCounter<i64>,
 	grpc_latency_histogram: Histogram<u64>,
 	grpc_request_counter: Counter<u64>,
@@ -713,12 +716,25 @@ impl Metrics {
 			.with_description("Volume of server-htlc-recv VTXOs created by successful rounds, in sats")
 			.with_unit("sat")
 			.build();
-		let unilateral_exit_counter = meter.u64_counter("unilateral_exit_counter")
-			.with_description("Unilateral exits observed on-chain (one per frontier VTXO whose funding tx first confirms)")
+		let onchain_exit_counter = meter.u64_counter("onchain_exit_counter")
+			.with_description("Unilateral exits that put a user VTXO on-chain, one per exit path")
 			.build();
-		let unilateral_exit_volume = meter.u64_counter("unilateral_exit_volume")
-			.with_description("Total VTXO value (sats) observed exiting unilaterally on-chain")
+		let onchain_exit_volume = meter.u64_counter("onchain_exit_volume")
+			.with_description("VTXO value that unilateral exits put on-chain, in sats; not what the user claims")
 			.with_unit("sat")
+			.build();
+		let unilateral_exit_claim_counter = meter.u64_counter("unilateral_exit_claim_counter")
+			.with_description("On-chain user VTXOs spent through a user clause, i.e. claimed by the user")
+			.build();
+		let unilateral_exit_claim_volume = meter.u64_counter("unilateral_exit_claim_volume")
+			.with_description("Total value (sats) of on-chain user VTXOs claimed by the user")
+			.with_unit("sat")
+			.build();
+		let onchain_genesis_tx_counter = meter.u64_counter("onchain_genesis_tx_counter")
+			.with_description("Confirmed txs that spend an on-chain VTXO and put new VTXOs on-chain")
+			.build();
+		let onchain_genesis_output_counter = meter.u64_counter("onchain_genesis_output_counter")
+			.with_description("VTXOs put on-chain by confirmed genesis txs")
 			.build();
 		let lightning_payment_sync_counter = meter.u64_counter("lightning_payment_sync_counter").build();
 		let lightning_routing_budget_utilisation_ppm =
@@ -786,6 +802,9 @@ impl Metrics {
 			.build();
 		let frontier_gauge = meter.u64_gauge("frontier_gauge")
 			.with_description("Unswept frontier VTXO value in sats, labeled by watchman action")
+			.build();
+		let board_cosign_sessions_gauge = meter.u64_gauge("board_cosign_sessions")
+			.with_description("Open board cosign sessions, labeled open, and the configured maximum, labeled max")
 			.build();
 		// gRPC metrics
 		let grpc_in_progress_counter = meter.i64_up_down_counter("grpc_requests_in_progress").build();
@@ -876,8 +895,12 @@ impl Metrics {
 			round_output_htlc_send_volume,
 			round_output_htlc_recv_counter,
 			round_output_htlc_recv_volume,
-			unilateral_exit_counter,
-			unilateral_exit_volume,
+			onchain_exit_counter,
+			onchain_exit_volume,
+			unilateral_exit_claim_counter,
+			unilateral_exit_claim_volume,
+			onchain_genesis_tx_counter,
+			onchain_genesis_output_counter,
 			lightning_payment_sync_counter,
 			lightning_routing_budget_utilisation_ppm,
 			lightning_payment_sync_queue_gauge,
@@ -893,6 +916,7 @@ impl Metrics {
 			vtxo_pool_amount_sum_gauge,
 			vtxo_pool_amount_sats_bucket_gauge,
 			frontier_gauge,
+			board_cosign_sessions_gauge,
 			grpc_in_progress_counter,
 			grpc_latency_histogram,
 			grpc_request_counter,
@@ -973,7 +997,7 @@ const ALLOWED_BARK_VERSIONS: &[&str] = &[
 	"0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4",
 	"0.2.5", "0.3.0", "0.4.0", "0.5.0", "0.6.0",
 	"0.6.1", "0.6.2", "0.7.0", "0.7.1", "0.8.0",
-	"0.8.1", "0.9.0",
+	"0.8.1", "0.9.0", "0.9.1",
 ];
 
 // Compile-time check: the workspace version must be in
@@ -1027,7 +1051,7 @@ pub enum BarkVersionClass {
 
 /// Splits decorated strings (e.g. `"bark-ffi/0.2.5-android"`) on
 /// non-`[0-9.]` and matches each token exactly against
-/// [ALLOWED_BARK_VERSIONS], so `"0.2.50"` does not collapse onto
+/// `ALLOWED_BARK_VERSIONS`, so `"0.2.50"` does not collapse onto
 /// `"0.2.5"`.
 pub fn classify_bark_version(client: Option<&str>) -> BarkVersionClass {
 	match client {
@@ -1237,15 +1261,45 @@ pub fn add_round_output_htlc_recv(amount_sats: u64) {
 	}
 }
 
-/// A frontier VTXO's funding tx confirmed on-chain, i.e. the user (or
-/// some watcher acting on their behalf) broadcast an exit-tree node. Each
-/// confirmed VTXO counts as one exit; the volume is the off-chain face
-/// value of the exiting VTXO.
-pub fn add_unilateral_exit(amount_sats: u64) {
+/// A unilateral exit put a user VTXO on-chain: the first on its exit path,
+/// which for an arkoor-received VTXO is the board or leaf it descends from.
+/// The volume is that VTXO's amount, not what the exiting user claims.
+pub fn add_onchain_exit(amount_sats: u64) {
 	if let Some(m) = TELEMETRY.get() {
 		let global_labels = m.global_labels();
-		m.unilateral_exit_counter.add(1, global_labels);
-		m.unilateral_exit_volume.add(amount_sats, global_labels);
+		m.onchain_exit_counter.add(1, global_labels);
+		m.onchain_exit_volume.add(amount_sats, global_labels);
+	}
+}
+
+/// An on-chain user VTXO was spent through one of its user clauses, i.e.
+/// the user claimed its money on-chain.
+pub fn add_unilateral_exit_claim(policy: VtxoPolicyKind, amount_sats: u64) {
+	if let Some(m) = TELEMETRY.get() {
+		let attrs = m.with_global_labels([KeyValue::new(VTXO_POLICY, policy.to_string())]);
+		m.unilateral_exit_claim_counter.add(1, &attrs);
+		m.unilateral_exit_claim_volume.add(amount_sats, &attrs);
+	}
+}
+
+/// A genesis tx confirmed: it spent an on-chain VTXO and put the VTXOs
+/// with these policies on-chain.
+pub fn add_onchain_genesis_tx(output_policies: impl IntoIterator<Item = VtxoPolicyKind>) {
+	if let Some(m) = TELEMETRY.get() {
+		m.onchain_genesis_tx_counter.add(1, m.global_labels());
+		for policy in output_policies {
+			let attrs = m.with_global_labels([KeyValue::new(VTXO_POLICY, policy.to_string())]);
+			m.onchain_genesis_output_counter.add(1, &attrs);
+		}
+	}
+}
+
+pub fn set_board_cosign_sessions(open: usize, max: usize) {
+	if let Some(m) = TELEMETRY.get() {
+		let open_attrs = m.with_global_labels([KeyValue::new(ATTRIBUTE_TYPE, "open")]);
+		m.board_cosign_sessions_gauge.record(u64::try_from(open).unwrap_or(u64::MAX), &open_attrs);
+		let max_attrs = m.with_global_labels([KeyValue::new(ATTRIBUTE_TYPE, "max")]);
+		m.board_cosign_sessions_gauge.record(u64::try_from(max).unwrap_or(u64::MAX), &max_attrs);
 	}
 }
 

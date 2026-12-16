@@ -485,8 +485,10 @@ impl Wallet {
 		let mut update = MovementUpdate::new();
 		if let RecoveryAction::Receive(receive, _) = &action {
 			current.wallet_owns_receive = match &receive.claim_destination {
-				Some(destination) => self.pubkey_keypair(&destination.policy().user_pubkey())
-					.await?.is_some(),
+				Some(destination) => match destination.policy().user_pubkey() {
+					Some(key) => self.pubkey_keypair(&key).await?.is_some(),
+					None => false,
+				},
 				None => true,
 			};
 			// Persist the exit signing witness before the handoff, so it is

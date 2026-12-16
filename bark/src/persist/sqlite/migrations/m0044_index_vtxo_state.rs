@@ -128,12 +128,25 @@ mod tests {
 		assert!(!has_index);
 		assert_retained_rows(&conn);
 		conn.execute("DROP TRIGGER reject_v44", []).unwrap();
+		conn.execute_batch("
+			CREATE TRIGGER reject_v45 BEFORE INSERT ON migrations WHEN NEW.value = 45
+			BEGIN SELECT RAISE(ABORT, 'stop once the Keychat 0.9.0 schema is committed'); END;
+		").unwrap();
+		drop(conn);
+
+		let error = SqliteClient::open_with_key(&path, KEY).unwrap_err();
+		assert!(format!("{error:#}").contains("stop once the Keychat 0.9.0 schema is committed"));
+		let conn = open_without_migration(&path);
+		assert_eq!(migrations.get_current_version(&conn).unwrap(), 44);
+		assert_retained_rows(&conn);
+		conn.execute("DROP TRIGGER reject_v45", []).unwrap();
 		drop(conn);
 
 		for _ in 0..2 {
 			let client = SqliteClient::open_with_key(&path, KEY).unwrap();
 			let conn = client.connect().unwrap();
-			assert_eq!(migrations.get_current_version(&conn).unwrap(), 44);
+			assert_eq!(migrations.get_current_version(&conn).unwrap(), 45);
+			conn.prepare("SELECT action_id FROM bark_board").unwrap();
 			assert_retained_rows(&conn);
 			let mut statement = conn.prepare(
 				"EXPLAIN QUERY PLAN SELECT * FROM most_recent_vtxo_state WHERE vtxo_id = ?1",

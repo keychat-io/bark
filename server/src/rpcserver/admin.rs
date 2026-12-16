@@ -60,31 +60,6 @@ impl rpc::server::RoundAdminService for Server {
 }
 
 #[async_trait]
-impl rpc::server::LightningAdminService for Server {
-	#[tracing::instrument(skip(self, req))]
-	async fn start_lightning_node(
-		&self,
-		req: tonic::Request<protos::LightningNodeUri>,
-	) -> Result<tonic::Response<protos::Empty>, tonic::Status> {
-		let req = req.into_inner();
-		let uri = http::Uri::from_str(req.uri.as_str()).badarg("invalid lightning node uri")?;
-		let _ = self.lightning_manager.activate(uri);
-		Ok(tonic::Response::new(protos::Empty{}))
-	}
-
-	#[tracing::instrument(skip(self, req))]
-	async fn stop_lightning_node(
-		&self,
-		req: tonic::Request<protos::LightningNodeUri>,
-	) -> Result<tonic::Response<protos::Empty>, tonic::Status> {
-		let req = req.into_inner();
-		let uri = http::Uri::from_str(req.uri.as_str()).badarg("invalid lightning node uri")?;
-		let _ = self.lightning_manager.disable(uri);
-		Ok(tonic::Response::new(protos::Empty{}))
-	}
-}
-
-#[async_trait]
 impl rpc::server::WatchmanAdminService for crate::watchman::Daemon {
 	#[tracing::instrument(skip(self, _req))]
 	async fn trigger_sweep(
@@ -171,8 +146,8 @@ impl rpc::server::NurseryAdminService for Server {
 				chunk_fee_rate_kwu: r.chunk_fee_rate.map(|f| f.to_sat_per_kwu()),
 				confirm_target_height: r.tx.confirm_target_height.into(),
 				confirmed_at_height: r.tx.confirmed_at_height.map(Into::into),
-				created_at: r.tx.created_at.timestamp() as u64,
-				abandoned_at: r.tx.abandoned_at.map(|t| t.timestamp() as u64),
+				created_at: u64::try_from(r.tx.created_at.as_second()).unwrap_or_default(),
+				abandoned_at: r.tx.abandoned_at.map(|t| u64::try_from(t.as_second()).unwrap_or_default()),
 			}).collect(),
 		}))
 	}
@@ -252,7 +227,6 @@ pub async fn run_rpc_server(srv: Arc<Server>) -> anyhow::Result<()> {
 	let routes = tonic::service::Routes::default()
 		.add_service(rpc::server::WalletAdminServiceServer::from_arc(srv.clone()))
 		.add_service(rpc::server::RoundAdminServiceServer::from_arc(srv.clone()))
-		.add_service(rpc::server::LightningAdminServiceServer::from_arc(srv.clone()))
 		.add_service(rpc::server::BanAdminServiceServer::from_arc(srv.clone()))
 		.add_service(rpc::server::NurseryAdminServiceServer::from_arc(srv.clone()))
 		.add_service(rpc::server::BlocklistAdminServiceServer::from_arc(srv.clone()));
@@ -275,6 +249,8 @@ pub async fn run_watchmand_admin_rpc_server(
 	daemon: Arc<crate::watchman::Daemon>,
 	rtmgr: RuntimeManager,
 ) -> anyhow::Result<()> {
+	let _worker = rtmgr.spawn_critical("WatchmandAdminRpcServer");
+
 	info!("Starting watchmand admin gRPC service on address {}", addr);
 
 	let routes = tonic::service::Routes::default()

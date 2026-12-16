@@ -23,11 +23,19 @@ pub type HandlerFuture<'a> =
 /// Handles NWC requests that arrived over a relay.
 ///
 /// The service does not authorise requests: anything addressed to a
-/// connection's service key and decrypted with it reaches `handle`. An
-/// implementation must check that `client` may call `request.method`, for
-/// example with [ConnectionStore::authorise], before touching the wallet.
+/// connection's service key and decrypted with it reaches `handle`, along with
+/// the client that signed it and the service key it was addressed to. An
+/// implementation must check that `client` may call `request.method` on
+/// `service`, for example with [ConnectionStore::authorise], before touching
+/// the wallet. Checking `client` alone lets an app probe the other service
+/// keys of its wallet with its own client key.
 ///
 /// [ConnectionStore::authorise]: crate::ConnectionStore::authorise
+///
+/// A request can reach `handle` more than once: the service keeps no record
+/// of the requests it handled, so a relay can resend a signed request after
+/// a restart. A method that moves money must be safe to repeat: a keysend
+/// without a client-supplied preimage is not.
 ///
 /// The transport knows nothing about wallets and the wallet knows nothing about
 /// relays, which is what lets the relay loop be tested without a wallet behind
@@ -43,7 +51,12 @@ pub type HandlerFuture<'a> =
 /// that fail when tapped.
 #[cfg(not(feature = "wasm-web"))]
 pub trait RequestHandler: Send + Sync + 'static {
-	fn handle(&self, client: PublicKey, request: Request) -> HandlerFuture<'_>;
+	fn handle(
+		&self,
+		client: PublicKey,
+		service: PublicKey,
+		request: Request,
+	) -> HandlerFuture<'_>;
 
 	fn supported_methods(&self) -> Vec<Method>;
 }
@@ -51,7 +64,12 @@ pub trait RequestHandler: Send + Sync + 'static {
 /// As above, without the thread-safety bounds wasm cannot satisfy.
 #[cfg(feature = "wasm-web")]
 pub trait RequestHandler: 'static {
-	fn handle(&self, client: PublicKey, request: Request) -> HandlerFuture<'_>;
+	fn handle(
+		&self,
+		client: PublicKey,
+		service: PublicKey,
+		request: Request,
+	) -> HandlerFuture<'_>;
 
 	fn supported_methods(&self) -> Vec<Method>;
 }

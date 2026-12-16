@@ -71,6 +71,11 @@ pub struct ArkInfo {
 	#[serde(rename = "min_board_amount_sat", with = "bitcoin::amount::serde::as_sat")]
 	#[cfg_attr(feature = "utoipa", schema(value_type = u64))]
 	pub min_board_amount: Amount,
+	/// The largest board vtxo amount the server cosigns, if the server sets a
+	/// limit. Zero means boards are disabled.
+	#[serde(default)]
+	#[cfg_attr(feature = "utoipa", schema(value_type = Option<u64>))]
+	pub max_board_amount: Option<Amount>,
 	/// offboard feerate in sat per kvb
 	pub offboard_feerate_sat_per_kvb: u64,
 	/// Indicates whether the Ark server requires clients to either
@@ -90,6 +95,15 @@ pub struct ArkInfo {
 	pub max_offboard_inputs: usize,
 	/// The maximum number of outputs of a single round participation
 	pub max_round_participation_outputs: usize,
+	/// The maximum number of input VTXOs of one round participation, if the
+	/// server advertises it.
+	#[serde(default)]
+	pub max_round_participation_inputs: Option<usize>,
+	/// The most the outputs of one round participation may add up to, if the
+	/// server sets a limit. Zero means round participation is disabled.
+	#[serde(default)]
+	#[cfg_attr(feature = "utoipa", schema(value_type = Option<u64>))]
+	pub max_round_amount: Option<Amount>,
 
 	/// The number of blocks a VTXO lives before it expires.
 	///
@@ -123,6 +137,8 @@ impl<'de> serde::Deserialize<'de> for ArkInfo {
 			max_user_invoice_cltv_delta: BlockDelta,
 			#[serde(rename = "min_board_amount_sat", with = "bitcoin::amount::serde::as_sat")]
 			min_board_amount: Amount,
+			#[serde(default)]
+			max_board_amount: Option<Amount>,
 			offboard_feerate_sat_per_kvb: u64,
 			ln_receive_anti_dos_required: bool,
 			fees: FeeSchedule,
@@ -131,6 +147,8 @@ impl<'de> serde::Deserialize<'de> for ArkInfo {
 			max_offboard_inputs: usize,
 			#[serde(default)]
 			max_round_participation_outputs: usize,
+			max_round_participation_inputs: Option<usize>,
+			max_round_amount: Option<Amount>,
 			#[serde(default)]
 			vtxo_expiry_delta: BlockDelta,
 		}
@@ -161,6 +179,7 @@ impl<'de> serde::Deserialize<'de> for ArkInfo {
 			required_board_confirmations: v.required_board_confirmations,
 			max_user_invoice_cltv_delta: v.max_user_invoice_cltv_delta,
 			min_board_amount: v.min_board_amount,
+			max_board_amount: v.max_board_amount,
 			offboard_feerate_sat_per_kvb: v.offboard_feerate_sat_per_kvb,
 			ln_receive_anti_dos_required: v.ln_receive_anti_dos_required,
 			fees: v.fees,
@@ -172,6 +191,8 @@ impl<'de> serde::Deserialize<'de> for ArkInfo {
 				0 => 4_usize.saturating_pow(v.nb_round_nonces as u32),
 				n => n,
 			},
+			max_round_participation_inputs: v.max_round_participation_inputs,
+			max_round_amount: v.max_round_amount,
 		})
 	}
 }
@@ -180,7 +201,9 @@ impl<'de> serde::Deserialize<'de> for ArkInfo {
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 pub struct NextRoundStart {
 	/// The next round start time in RFC 3339 format
-	pub start_time: chrono::DateTime<chrono::Local>,
+	#[serde(with = "serde_utils::local_time")]
+	#[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+	pub start_time: jiff::Timestamp,
 }
 
 impl<T: Borrow<ark::ArkInfo>> From<T> for ArkInfo {
@@ -204,12 +227,15 @@ impl<T: Borrow<ark::ArkInfo>> From<T> for ArkInfo {
 			required_board_confirmations: v.required_board_confirmations,
 			max_user_invoice_cltv_delta: v.max_user_invoice_cltv_delta,
 			min_board_amount: v.min_board_amount,
+			max_board_amount: v.max_board_amount,
 			offboard_feerate_sat_per_kvb: v.offboard_feerate.to_sat_per_kwu() * 4,
 			ln_receive_anti_dos_required: v.ln_receive_anti_dos_required,
 			fees: v.fees.clone().into(),
 			max_vtxo_exit_depth: v.max_vtxo_exit_depth,
 			max_offboard_inputs: v.max_offboard_inputs,
 			max_round_participation_outputs: v.max_round_participation_outputs,
+			max_round_participation_inputs: v.max_round_participation_inputs,
+			max_round_amount: v.max_round_amount,
 			tos_link: v.tos_link.clone(),
 		}
 	}
@@ -283,7 +309,7 @@ pub struct Balance {
 	#[serde(rename = "claimable_lightning_receive_sat", with = "bitcoin::amount::serde::as_sat")]
 	#[cfg_attr(feature = "utoipa", schema(value_type = u64))]
 	pub claimable_lightning_receive: Amount,
-	/// Sats locked in VTXOs forfeited for a round that has not yet
+	/// Sats locked in VTXOs used as inputs to a round that has not yet
 	/// completed.
 	#[serde(rename = "pending_in_round_sat", with = "bitcoin::amount::serde::as_sat")]
 	#[cfg_attr(feature = "utoipa", schema(value_type = u64))]
@@ -301,7 +327,8 @@ pub struct Balance {
 	pub pending_arkoor_send: Amount,
 	/// Sats locked in an offboard whose transaction has not been broadcast
 	/// yet, including any change that comes back. Once the transaction is on
-	/// the network the sats belong to the on-chain wallet.
+	/// the network the sats are no longer counted here: they belong to the
+	/// destination address, which can be in the wallet's own on-chain wallet.
 	#[serde(default, rename = "pending_offboard_sat", with = "bitcoin::amount::serde::as_sat")]
 	#[cfg_attr(feature = "utoipa", schema(value_type = u64, required))]
 	pub pending_offboard: Amount,
@@ -358,7 +385,8 @@ pub struct BalanceSummary {
 	#[cfg_attr(feature = "utoipa", schema(value_type = u64))]
 	pub needs_refresh: Amount,
 	/// Sats held by operations in progress: the sum of the `pending_*_sat`
-	/// fields of [Balance]. They either come back as spendable or leave the
+	/// fields and `claimable_lightning_receive_sat` of [Balance]. They either
+	/// come back as spendable or leave the
 	/// wallet, for example to the on-chain wallet.
 	#[serde(rename = "pending_sat", with = "bitcoin::amount::serde::as_sat")]
 	#[cfg_attr(feature = "utoipa", schema(value_type = u64))]
@@ -642,16 +670,20 @@ pub struct LightningReceiveInfo {
 	#[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>, required = true))]
 	pub htlc_vtxo_ids: Vec<VtxoId>,
 	/// The timestamp at which the receive settled, if it has.
-	pub settled_at: Option<chrono::DateTime<chrono::Local>>,
+	#[serde(default, with = "serde_utils::local_time::opt")]
+	#[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+	pub settled_at: Option<jiff::Timestamp>,
 
 	/// The timestamp at which the preimage was revealed.
 	#[deprecated(note = "no longer tracked; use `state` and `settled_at`")]
-	#[serde(default)]
-	pub preimage_revealed_at: Option<chrono::DateTime<chrono::Local>>,
+	#[serde(default, with = "serde_utils::local_time::opt")]
+	#[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+	pub preimage_revealed_at: Option<jiff::Timestamp>,
 	/// The timestamp at which the lightning receive was finished.
 	#[deprecated(note = "renamed to `settled_at`")]
-	#[serde(default)]
-	pub finished_at: Option<chrono::DateTime<chrono::Local>>,
+	#[serde(default, with = "serde_utils::local_time::opt")]
+	#[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+	pub finished_at: Option<jiff::Timestamp>,
 	/// The HTLC VTXOs granted by the server for the lightning receive.
 	#[deprecated(note = "replaced by `htlc_vtxo_ids`")]
 	#[serde(default, deserialize_with = "serde_utils::null_as_default")]
@@ -898,6 +930,7 @@ mod test {
 			required_board_confirmations: 3,
 			max_user_invoice_cltv_delta: BlockDelta::new(100),
 			min_board_amount: Amount::from_sat(1000),
+			max_board_amount: None,
 			offboard_feerate_sat_per_kvb: 1000,
 			ln_receive_anti_dos_required: false,
 			fees: ark::fees::FeeSchedule::default().into(),
@@ -905,6 +938,8 @@ mod test {
 			tos_link: None,
 			max_offboard_inputs: 4,
 			max_round_participation_outputs: 4,
+			max_round_participation_inputs: Some(1000),
+			max_round_amount: None,
 		}
 	}
 
@@ -969,12 +1004,15 @@ mod test {
 				required_board_confirmations: j.required_board_confirmations,
 				max_user_invoice_cltv_delta: j.max_user_invoice_cltv_delta,
 				min_board_amount: j.min_board_amount,
+				max_board_amount: j.max_board_amount,
 				offboard_feerate: FeeRate::from_sat_per_kwu(j.offboard_feerate_sat_per_kvb / 4),
 				ln_receive_anti_dos_required: j.ln_receive_anti_dos_required,
 				fees: j.fees.into(),
 				max_vtxo_exit_depth: j.max_vtxo_exit_depth,
 				max_offboard_inputs: j.max_offboard_inputs,
 				max_round_participation_outputs: j.max_round_participation_outputs,
+				max_round_participation_inputs: j.max_round_participation_inputs,
+				max_round_amount: j.max_round_amount,
 				tos_link: j.tos_link,
 			}
 		}

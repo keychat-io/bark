@@ -389,13 +389,12 @@ impl TestContext {
 		let name = name.as_ref();
 		let data_dir = self.datadir.join(name);
 
-		let cln_array = if let Some(lnd) = lightningd {
+		let cln = if let Some(lnd) = lightningd {
 			let grpc_details = lnd.grpc_details().await;
 			let hold_details = lnd.hold_details().await;
 
 			let lightningd = server::config::Lightningd {
 				uri: Uri::from_str(&grpc_details.uri).expect("failed to parse cln grpc uri"),
-				priority: 1,
 				server_cert_path: grpc_details.server_cert_path,
 				client_cert_path: grpc_details.client_cert_path,
 				client_key_path: grpc_details.client_key_path,
@@ -407,12 +406,9 @@ impl TestContext {
 				})
 			};
 
-			let mut cln_array = Vec::new();
-			cln_array.push(lightningd);
-
-			cln_array
+			Some(lightningd)
 		} else {
-			Vec::new()
+			None
 		};
 
 		// Create a new postgres database with the name of the test and database
@@ -434,10 +430,14 @@ impl TestContext {
 			max_round_participation_outputs: 4,
 			round_forfeit_nonces_timeout: Duration::from_secs(30),
 			round_withheld_signatures_ban: BlockDelta::new(9),
-			required_board_confirmations: constants::BOARD_CONFIRMATIONS as usize,
+			board_trust_confirmations: constants::BOARD_CONFIRMATIONS as usize,
+			board_register_confirmations: 0,
+			board_cosign_session_timeout: Duration::from_secs(600),
+			max_board_cosign_sessions: 10_000,
 			min_trusted_confs: 1,
 			max_vtxo_amount: None,
 			max_board_amount: None,
+			max_legacy_board_amount: None,
 			max_offboard_amount: None,
 			max_arkoor_amount: None,
 			max_ln_send_amount: None,
@@ -477,6 +477,7 @@ impl TestContext {
 				fallback_fee_rate_regular: FeeRate::from_sat_per_vb_u32(7),
 				fallback_fee_rate_slow: FeeRate::from_sat_per_vb_u32(5),
 				max_fee_rate: None,
+				estimate_mode: server::fee_estimator::EstimateMode::Economical,
 			},
 			rpc: server::config::Rpc {
 				// these will be overwritten on start, but can't be empty
@@ -484,6 +485,7 @@ impl TestContext {
 				max_pending_accept_reset_streams: None,
 				admin_address: None,
 				integration_address: None,
+				internal_address: None,
 			},
 			bitcoind: server::config::Bitcoind {
 				url: bitcoind.rpc_url(),
@@ -492,7 +494,7 @@ impl TestContext {
 				rpc_pass: None,
 			},
 			postgres: postgres_cfg,
-			cln_array,
+			cln,
 			cln_reconnect_interval: Duration::from_secs(10),
 			invoice_check_interval: Duration::from_secs(3),
 			cln_xpay_timeout: Duration::from_secs(5),
@@ -554,6 +556,7 @@ impl TestContext {
 		srv: &Captaind,
 	) -> server::config::watchmand::Config {
 		let sweep_address = srv.wallet_status().await.rounds.address.assume_checked();
+		let captaind_internal_url = srv.config().rpc.internal_address.map(|a| format!("http://{a}"));
 
 		let name = name.as_ref();
 		let data_dir = self.datadir.join(name);
@@ -575,6 +578,7 @@ impl TestContext {
 			network: Network::Regtest,
 			min_trusted_confs: 1,
 			sync_manager_block_poll_interval: Duration::from_millis(100),
+			board_tick_interval: Duration::from_secs(1),
 			otel_collector_endpoint: None,
 			otel_tracing_sampler: Some(1f64),
 			otel_deployment_name: format!("{}/{}", self.test_name, name),
@@ -585,6 +589,7 @@ impl TestContext {
 				fallback_fee_rate_regular: FeeRate::from_sat_per_vb_u32(7),
 				fallback_fee_rate_slow: FeeRate::from_sat_per_vb_u32(5),
 				max_fee_rate: None,
+				estimate_mode: server::fee_estimator::EstimateMode::Economical,
 			},
 			bitcoind: server::config::Bitcoind {
 				url: bitcoind.rpc_url(),
@@ -594,6 +599,7 @@ impl TestContext {
 			},
 			htlc_settlement_poll_interval: Duration::from_secs(5),
 			admin_address: None,
+			captaind_internal_url,
 			bitcoin_address_blocklist: None,
 			bitcoin_address_blocklist_refresh_interval: None,
 		}
@@ -639,10 +645,8 @@ impl TestContext {
 		srv: &dyn ToArkUrl,
 		bitcoind: Option<&Bitcoind>,
 	) -> bark::Config {
-		#[allow(deprecated)]
 		bark::Config {
 			server_address: srv.ark_url(),
-			server_access_token: None,
 			user_agent: None,
 			esplora_address: if bitcoind.is_none() {
 				Some(self.electrs.as_ref().expect("need either bitcoind or electrs").rest_url())
@@ -657,6 +661,10 @@ impl TestContext {
 			socks5_proxy: None,
 
 			vtxo_refresh_expiry_threshold: BlockDelta::new(24),
+			vtxo_refresh_schedule_margin: BlockDelta::new(12),
+			vtxo_refresh_participation_delta: BlockDelta::new(6),
+			vtxo_refresh_schedule_grace: BlockDelta::new(0),
+			auto_refresh_strategy: bark::AutoRefreshStrategy::SelfSigned,
 			vtxo_exit_margin: BlockDelta::new(12),
 			board_lifetime: BlockDelta::new(4320),
 			htlc_recv_claim_delta: BlockDelta::new(18),
@@ -665,10 +673,12 @@ impl TestContext {
 			round_tx_required_confirmations: constants::ROUND_CONFIRMATIONS.try_into().unwrap(),
 			offboard_required_confirmations: constants::OFFBOARD_CONFIRMATIONS.try_into().unwrap(),
 			offboard_lost_tx_grace_period_secs: 3600,
-			daemon_sync_interval_secs: 3,
-			daemon_manual_sync: false,
 			change_vtxo_split_factor: 2,
 			vtxo_key_gap_limit: bark::DEFAULT_VTXO_KEY_GAP_LIMIT,
+			daemon: bark::DaemonConfig {
+				sync_interval_secs: 3,
+				manual_sync: false,
+			},
 		}
 	}
 
@@ -860,7 +870,20 @@ impl TestContext {
 
 		let height = self.bitcoind().get_block_count().await;
 		info!("New chain tip: {}", height);
-		BlockHeight::new(height as u32)
+		let height = BlockHeight::new(u32::try_from(height).expect("block height fits in u32"));
+		self.await_watchmands_sync(height).await;
+		height
+	}
+
+	/// Waits until the watchmand of every test server reached `tip`. watchmand
+	/// creates board vtxos, so a wallet synced after this sees them.
+	pub async fn await_watchmands_sync(&self, tip: BlockHeight) {
+		let captainds = self.captainds.lock().unwrap().clone();
+		for srv in captainds {
+			if let Some(watchmand) = srv.try_watchmand() {
+				watchmand.wait_for_sync_height(tip).await;
+			}
+		}
 	}
 
 	/// Generated a block using the central bitcoind without waiting for propagation
@@ -896,6 +919,10 @@ impl TestContext {
 		}
 		self.bitcoind().generate(crate::constants::BOARD_CONFIRMATIONS).await;
 		self.await_block_count_sync().await;
+
+		// watchmand creates the board vtxos once the funding txs have the trust depth.
+		let tip = BlockHeight::new(u32::try_from(self.bitcoind().get_block_count().await)?);
+		self.await_watchmands_sync(tip).await;
 
 		wallet.sync().await;
 

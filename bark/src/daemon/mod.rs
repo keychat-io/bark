@@ -1,20 +1,29 @@
 pub mod tip_watcher;
 
+use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ark::rounds::RoundEvent;
 use futures::{FutureExt, StreamExt};
+#[cfg(feature = "wasm-web")]
+use futures::channel::oneshot;
+#[cfg(feature = "wasm-web")]
+use futures::future::AbortHandle;
 use log::{info, trace, warn};
 #[cfg(not(feature = "wasm-web"))]
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Wallet, WalletInner};
-use crate::utils::ReconnectBackoff;
+use crate::{AutoRefreshStrategy, Wallet, WalletInner};
+use crate::daemon::tip_watcher::{TipSubscription, TipWatcher};
+use crate::utils::{RECONNECT_BACKOFF_MAX, ReconnectBackoff};
 
 
+/// How long a restart lets the previous daemon
+/// finish its work in flight before aborting it.
+const RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A handle to a running background daemon
 #[cfg(not(feature = "wasm-web"))]
@@ -27,6 +36,10 @@ pub struct DaemonHandle {
 #[cfg(feature = "wasm-web")]
 pub struct DaemonHandle {
 	shutdown: CancellationToken,
+	/// Aborts the daemon's task.
+	abort: AbortHandle,
+	/// Resolves once the daemon's task has finished or was aborted.
+	done: oneshot::Receiver<()>,
 }
 
 /// Only for connection/heartbeat/subscription reads, never financial work.
@@ -54,6 +67,67 @@ impl DaemonHandle {
 		self.jh.await?;
 		Ok(())
 	}
+
+	/// Stop the daemon process, wait up to `timeout` for it to finish its
+	/// work in flight and abort whatever is still running after that.
+	///
+	/// An aborted task stops at its current await point, as if the process
+	/// had been killed there, except that the locks it holds are released.
+	///
+	/// The daemon is also aborted if this future is dropped before the
+	/// daemon has finished.
+	async fn stop_wait_or_abort(self, timeout: Duration) {
+		self.stop();
+
+		#[cfg(not(feature = "wasm-web"))]
+		{
+			let mut task = AbortOnDrop(self.jh);
+			match bark_runtime::timeout(timeout, &mut task.0).await {
+				Ok(Ok(())) => {},
+				Ok(Err(e)) => warn!("Daemon terminated unexpectedly while stopping: {e}"),
+				Err(_) => {
+					warn!("Daemon still busy {timeout:?} after the stop signal, aborting its tasks");
+					task.0.abort();
+					let _ = (&mut task.0).await;
+				},
+			}
+		}
+
+		#[cfg(feature = "wasm-web")]
+		{
+			let task = AbortOnDrop(self.abort);
+			let mut done = self.done;
+			if bark_runtime::timeout(timeout, &mut done).await.is_err() {
+				warn!("Daemon still busy {timeout:?} after the stop signal, aborting its tasks");
+				task.0.abort();
+				let _ = done.await;
+			}
+		}
+	}
+}
+
+/// Run `fut` as the task of a daemon that shuts down on `shutdown`.
+#[cfg(not(feature = "wasm-web"))]
+fn spawn_daemon<F>(shutdown: CancellationToken, fut: F) -> DaemonHandle
+where
+	F: Future<Output = ()> + Send + 'static,
+{
+	DaemonHandle { shutdown, jh: crate::utils::spawn(fut) }
+}
+
+/// Run `fut` as the task of a daemon that shuts down on `shutdown`.
+#[cfg(feature = "wasm-web")]
+fn spawn_daemon<F>(shutdown: CancellationToken, fut: F) -> DaemonHandle
+where
+	F: Future<Output = ()> + 'static,
+{
+	let (fut, abort) = futures::future::abortable(fut);
+	let (done_tx, done) = oneshot::channel();
+	crate::utils::spawn(async move {
+		let _ = fut.await;
+		let _ = done_tx.send(());
+	});
+	DaemonHandle { shutdown, abort, done }
 }
 
 pub(crate) fn start_daemon(
@@ -69,21 +143,37 @@ pub(crate) fn start_offchain_notifications(wallet: &Wallet) -> DaemonHandle {
 fn start(wallet: &Wallet, offchain_only: bool) -> DaemonHandle {
 	let shutdown = CancellationToken::new();
 	let proc = DaemonProcess::new(shutdown.clone(), wallet);
+	spawn_daemon(shutdown, async move {
+		if offchain_only { proc.run_offchain_notifications().await } else { proc.run().await }
+	})
+}
 
-	#[cfg(not(feature = "wasm-web"))]
-	{
-		let jh = crate::utils::spawn(async move {
-			if offchain_only { proc.run_offchain_notifications().await } else { proc.run().await }
-		});
-		DaemonHandle { shutdown, jh }
-	}
-	#[cfg(feature = "wasm-web")]
-	{
-		crate::utils::spawn(async move {
-			if offchain_only { proc.run_offchain_notifications().await } else { proc.run().await }
-		});
-		DaemonHandle { shutdown }
-	}
+/// Start a new daemon that first stops the `previous` one, if any.
+///
+/// A request the previous daemon has stuck on a dead connection can take
+/// over a minute to fail, and it may hold a wallet lock the new daemon
+/// needs. The previous daemon is therefore aborted if it has not finished
+/// within [RESTART_DRAIN_TIMEOUT].
+///
+/// Stopping the previous daemon is part of the new daemon's task, so the
+/// returned handle covers the whole restart: stopping it while the previous
+/// daemon is still finishing keeps the new one from doing any work.
+pub(crate) fn wake_daemon(
+	wallet: &Wallet,
+	previous: Option<DaemonHandle>,
+) -> DaemonHandle {
+	let shutdown = CancellationToken::new();
+	let proc = DaemonProcess::new(shutdown.clone(), wallet);
+	spawn_daemon(shutdown, async move {
+		if let Some(previous) = previous {
+			previous.stop_wait_or_abort(RESTART_DRAIN_TIMEOUT).await;
+		}
+		if proc.shutdown.is_cancelled() {
+			info!("Daemon stopped before it finished restarting");
+			return;
+		}
+		proc.run().await;
+	})
 }
 
 /// The daemon is responsible for running the wallet and performing the
@@ -103,8 +193,12 @@ struct DaemonProcess {
 	/// upgrade `wallet` just to know how long to sleep.
 	sync_interval: Duration,
 
-	/// Cached [crate::Config::daemon_manual_sync].
+	/// Cached [crate::DaemonConfig::manual_sync].
 	manual_sync: bool,
+
+	/// The chain tip watcher shared by the sync and refresh processes,
+	/// started on demand.
+	tip_watcher: tokio::sync::Mutex<Option<TipWatcher>>,
 }
 
 impl DaemonProcess {
@@ -135,10 +229,24 @@ impl DaemonProcess {
 		DaemonProcess {
 			connected: AtomicBool::new(false),
 			shutdown,
-			sync_interval: Duration::from_secs(wallet.config().daemon_sync_interval_secs),
-			manual_sync: wallet.config().daemon_manual_sync,
+			sync_interval: Duration::from_secs(wallet.config().daemon.sync_interval_secs),
+			manual_sync: wallet.config().daemon.manual_sync,
 			wallet: Arc::downgrade(&wallet.inner),
+			tip_watcher: tokio::sync::Mutex::new(None),
 		}
+	}
+
+	/// Subscribe to the shared chain tip watcher, starting it if it is not
+	/// running.
+	async fn subscribe_tip(&self, wallet: &Wallet) -> anyhow::Result<TipSubscription> {
+		let mut watcher = self.tip_watcher.lock().await;
+		if let Some(running) = watcher.as_ref().filter(|w| w.is_running()) {
+			return Ok(running.subscribe());
+		}
+		let started = wallet.chain().tip_watcher(self.sync_interval).await?;
+		let subscription = started.subscribe();
+		*watcher = Some(started);
+		Ok(subscription)
 	}
 
 	/// Upgrade the weak wallet reference for one unit of work.
@@ -163,49 +271,96 @@ impl DaemonProcess {
 		}
 	}
 
-	/// Recursively resubscribe to mailbox message stream by waiting and
-	/// calling [Wallet::subscribe_store_mailbox_messages] again until
-	/// the daemon is shutdown.
+	/// Keep the mailbox message subscription alive for the lifetime of
+	/// the daemon, reconnecting as needed.
 	///
-	/// The mailbox stream is always-on and sets `connected` to `false`
-	/// when it breaks, so other processes can back off.
+	/// When the stream breaks or the server is marked unreachable, this
+	/// process replaces the server connection itself and resubscribes
+	/// after a reconnect backoff, which grows while attempts keep failing.
+	///
+	/// `connected` follows the outcome of that replacement, so other
+	/// processes back off while the server is unreachable.
 	async fn run_mailbox_messages_process(&self) {
+		let mut backoff = ReconnectBackoff::new();
 		loop {
-			let shutdown = self.shutdown.clone();
-			if self.connected.load(Ordering::Relaxed) {
-				trace!("Daemon subscribing to mailbox message stream");
-				let r = Wallet::subscribe_process_mailbox_messages_weak(
-					self.wallet.clone(), None, shutdown,
-				).await;
-				if let Err(e) = r {
-					warn!("An error occurred while processing mailbox messages: {e:#}");
-					self.connected.store(false, Ordering::Relaxed);
+			// Only subscribe while the server is reachable: a subscription
+			// on a dead connection hangs until its keepalive gives up.
+			let reconnect = if self.connected.load(Ordering::Relaxed) {
+				match self.process_mailbox_stream(&mut backoff).await {
+					Ok(()) => false,
+					Err(e) => {
+						warn!("An error occurred while processing mailbox messages: {e:#}");
+						true
+					},
 				}
-			}
+			} else {
+				true
+			};
 
+			// Wait before reconnecting too, so a server
+			// that keeps failing is not hit in a tight loop.
 			futures::select! {
-				_ = bark_runtime::sleep(self.sync_interval).fuse() => {},
+				_ = backoff.wait().fuse() => {},
 				_ = self.shutdown.cancelled().fuse() => {
 					info!("Shutdown signal received! Shutting mailbox messages process...");
 					break;
 				},
 			}
+
+			if reconnect {
+				let Some(wallet) = self.wallet() else {
+					info!("Wallet has been dropped. Shutting down mailbox messages process...");
+					break;
+				};
+				match wallet.reconnect_server_until_shutdown(&self.shutdown).await {
+					Ok(()) => self.connected.store(true, Ordering::Relaxed),
+					Err(e) => {
+						// The server connection check process reports
+						// an unreachable server at a higher log level.
+						trace!("Ark server reconnect before mailbox resubscribe failed: {e:#}");
+						self.connected.store(false, Ordering::Relaxed);
+					},
+				}
+			}
 		}
 	}
 
+	/// Subscribe to the mailbox and process its messages until
+	/// the subscription fails or the daemon shuts down.
+	///
+	/// `backoff` is reset once a stream has stayed open longer than the
+	/// longest backoff step, so a stream that was healthy for a while
+	/// reconnects promptly after it eventually drops.
+	async fn process_mailbox_stream(
+		&self,
+		backoff: &mut ReconnectBackoff,
+	) -> anyhow::Result<()> {
+		trace!("Daemon subscribing to mailbox message stream");
+		let mut opened_at = None;
+		let res = Wallet::subscribe_process_mailbox_messages_weak(
+			self.wallet.clone(), None, self.shutdown.clone(), &mut opened_at,
+		).await;
+
+		// A subscribe request that hung until it timed out
+		// opened no stream and keeps the backoff growing.
+		if opened_at.is_some_and(|t| t.elapsed() >= RECONNECT_BACKOFF_MAX) {
+			backoff.reset();
+		}
+
+		res
+	}
+
 	async fn handle_round_event(&self, wallet: &Wallet, event: &RoundEvent) -> anyhow::Result<()> {
-		// Keychat owns cadence and confirmation; pending rounds still progress below.
-		if wallet.config().daemon_auto_refresh {
-			match &event {
-				&RoundEvent::Attempt(attempt) => {
-					if attempt.attempt_seq == 0 {
-						if let Err(err) = wallet.join_round_for_maintenance_refresh(attempt).await {
-							warn!("Failed to join round for maintenance refresh: {:#}", err);
-						}
-					};
-				},
-				_ => {},
-			};
+		// With the self-signed strategy, join the round to refresh what needs it.
+		// The delegated one submits its refreshes from the refresh schedule process.
+		if let RoundEvent::Attempt(attempt) = event
+			&& attempt.attempt_seq == 0
+			&& wallet.config().daemon_auto_refresh
+			&& wallet.config().auto_refresh_strategy == AutoRefreshStrategy::SelfSigned
+		{
+			if let Err(err) = wallet.join_round_for_maintenance_refresh(attempt).await {
+				warn!("Failed to join round for maintenance refresh: {:#}", err);
+			}
 		}
 
 		wallet.progress_pending_rounds(Some(event)).await
@@ -259,6 +414,10 @@ impl DaemonProcess {
 
 	/// Keep the round events subscription alive for the
 	/// lifetime of the daemon, reconnecting as needed.
+	///
+	/// While the server is marked unreachable, this process does not
+	/// subscribe: a subscription on a connection that may have died
+	/// hangs until its keepalive gives up.
 	async fn run_round_events_process(&self) {
 		let mut backoff = ReconnectBackoff::new();
 		loop {
@@ -267,17 +426,21 @@ impl DaemonProcess {
 				break;
 			}
 
-			match self.process_round_event_stream(&mut backoff).await {
-				Ok(()) => {},
-				// A tonic h2 stream reset is almost always a
-				// proxy- or server-side idle timeout rather than
-				// a real failure; resubscribe quietly.
-				Err(e) if crate::utils::is_h2_stream_error(&e) => {
-					trace!("Round events stream reset by server, reconnecting: {e:#}");
-				},
-				Err(e) => {
-					warn!("An error occured while processing pending rounds: {e:#}");
-				},
+			if !self.connected.load(Ordering::Relaxed) {
+				trace!("Round events subscription waits for the server to be reachable");
+			} else {
+				match self.process_round_event_stream(&mut backoff).await {
+					Ok(()) => {},
+					// A tonic h2 stream reset is almost always a
+					// proxy- or server-side idle timeout rather than
+					// a real failure; resubscribe quietly.
+					Err(e) if crate::utils::is_h2_stream_error(&e) => {
+						trace!("Round events stream reset by server, reconnecting: {e:#}");
+					},
+					Err(e) => {
+						warn!("An error occured while processing pending rounds: {e:#}");
+					},
+				}
 			}
 
 			// Always back off before resubscribing. Otherwise a stream the
@@ -315,7 +478,8 @@ impl DaemonProcess {
 			}
 
 			let Some(wallet) = self.wallet() else { break };
-			let result = wallet.refresh_server_until_shutdown(&self.shutdown).await;
+			let result = wallet.reconnect_server_until_shutdown(&self.shutdown).await;
+			if self.shutdown.is_cancelled() { break; }
 			if let Err(ref e) = result {
 				warn!("Ark server reconnect failed: {:#}", e);
 			} else {
@@ -331,8 +495,8 @@ impl DaemonProcess {
 		// backstop. On bitcoind the watcher listens on ZMQ when configured;
 		// otherwise (including Esplora and wasm) it polls the backend.
 		let mut tip_rx = match self.wallet() {
-			Some(wallet) => match wallet.chain().tip_watcher(self.sync_interval).await {
-				Ok(watcher) => Some(watcher.subscribe()),
+			Some(wallet) => match self.subscribe_tip(&wallet).await {
+				Ok(subscription) => Some(subscription),
 				Err(e) => {
 					warn!("Daemon failed to start tip watcher, syncing on interval only: {e:#}");
 					None
@@ -346,15 +510,13 @@ impl DaemonProcess {
 		loop {
 			// using if let to scope the wallet variable
 			if let Some(wallet) = self.wallet() {
+				// Fee rates come from the chain source, and exits are fee-bumped
+				// with them, so they must stay current while the server is down.
+				if let Err(e) = wallet.chain().update_fee_rates(wallet.config().fallback_fee_rate).await {
+					warn!("An error occured while updating fee rates: {e:#}");
+				}
+
 				if self.connected.load(Ordering::Relaxed) {
-					if let Err(e) = wallet.chain().update_fee_rates(wallet.config().fallback_fee_rate).await {
-						warn!("An error occured while updating fee rates: {e:#}");
-					}
-
-					if let Err(e) = wallet.sync_pending_boards().await {
-						warn!("An error occured while syncing pending board: {e:#}");
-					}
-
 					if let Err(e) = wallet.sync_pending_offboards().await {
 						warn!("An error occured while syncing pending offboards: {e:#}");
 					}
@@ -367,13 +529,28 @@ impl DaemonProcess {
 						warn!("An error occurred while syncing pending arkoor sends: {e:#}");
 					}
 
+					if let Err(e) = wallet.sync_pending_arkoor_receives().await {
+						warn!("An error occurred while syncing pending arkoor receives: {e:#}");
+					}
+
+					// Ahead of the arkoor sends, so an arkoor send stuck on a
+					// dead connection does not hold up a claim the payer waits on.
 					if let Err(e) = wallet.sync_pending_lightning_receives().await {
 						warn!("An error occurred while syncing pending lightning receives: {e:#}");
+					}
+
+					if let Err(e) = wallet.sync_pending_arkoor_sends().await {
+						warn!("An error occurred while syncing pending arkoor sends: {e:#}");
 					}
 				}
 
 				if let Err(e) = wallet.sync_onchain().await {
 					warn!("An error occured while syncing onchain: {e:#}");
+				}
+
+				// Without the server a board still has to exit before expiry.
+				if let Err(e) = wallet.sync_pending_boards().await {
+					warn!("An error occured while syncing pending board: {e:#}");
 				}
 
 				if let Err(e) = wallet.sync_pending_rounds().await {
@@ -412,6 +589,67 @@ impl DaemonProcess {
 		}
 	}
 
+	/// Flush the refresh schedule when refresh inputs change, on each new
+	/// block, and at shutdown. With the delegated [AutoRefreshStrategy], each
+	/// flush also submits a delegated refresh for the next round of the VTXOs
+	/// that must be refreshed.
+	///
+	/// The daemon version of [Wallet::run_refresh_manager]. It upgrades its
+	/// weak wallet reference only for each flush.
+	async fn run_refresh_schedule_process(&self) {
+		let (mut changes, mut tip_rx) = {
+			let Some(wallet) = self.wallet() else { return };
+			if !wallet.config().daemon_auto_refresh {
+				return;
+			}
+			let tip_rx = match self.subscribe_tip(&wallet).await {
+				Ok(subscription) => Some(subscription),
+				Err(e) => {
+					warn!("Refresh schedule failed to start tip watcher, flushing on interval \
+						only: {e:#}");
+					None
+				},
+			};
+			(wallet.refresh_manager().subscribe_changes(), tip_rx)
+		};
+
+		loop {
+			if self.connected.load(Ordering::Relaxed) {
+				let Some(wallet) = self.wallet() else { break };
+				if let Err(e) = wallet.flush_refresh_schedule_and_maintain_if_due().await {
+					warn!("An error occurred while updating the scheduled refreshes: {e:#}");
+				}
+			}
+
+			futures::select! {
+				changed = changes.changed().fuse() => if changed.is_err() { break },
+				ticked = async {
+					match tip_rx.as_mut() {
+						Some(rx) => rx.changed().await.is_ok(),
+						None => {
+							bark_runtime::sleep(self.sync_interval).await;
+							true
+						},
+					}
+				}.fuse() => if !ticked {
+					warn!("Tip watcher stopped; the refresh schedule falls back to \
+						interval-only flushing");
+					tip_rx = None;
+				},
+				_ = self.shutdown.cancelled().fuse() => {
+					// The wallet may be dropped already: then nothing is left to flush.
+					let wallet = self.wallet.upgrade().map(|inner| Wallet { inner });
+					if let Some(wallet) = wallet && self.connected.load(Ordering::Relaxed) {
+						if let Err(e) = wallet.shutdown_refresh_manager().await {
+							warn!("Error updating the scheduled refreshes at shutdown: {e:#}");
+						}
+					}
+					break;
+				},
+			}
+		}
+	}
+
 	/// Periodically progress unilateral exits.
 	///
 	/// This deliberately runs in its own loop rather than as part of
@@ -422,6 +660,21 @@ impl DaemonProcess {
 		loop {
 			if let Some(wallet) = self.wallet() {
 				if wallet.inner.onchain.is_some() {
+					// Find new fee funds without waiting on the server-bound sync loop.
+					// Not bounded: an esplora sync only applies once complete, and
+					// CPFP needs the onchain wallet lock the sync holds anyway.
+					if wallet.exit_mgr().has_pending_exits().await {
+						futures::select! {
+							res = wallet.sync_onchain().fuse() => if let Err(e) = res {
+								warn!("An error occurred while syncing onchain for exits: {:#}", e);
+							},
+							_ = self.shutdown.cancelled().fuse() => {
+								info!("Shutdown signal received! Shutting down exit progress process...");
+								break;
+							},
+						}
+					}
+
 					if let Err(e) = wallet.exit_mgr().progress_exits_with_cpfp(&wallet, None).await {
 						warn!("An error occurred while progressing exits: {:#}", e);
 					}
@@ -449,16 +702,21 @@ impl DaemonProcess {
 	async fn run_startup_tasks(&self) {
 		let Some(wallet) = self.wallet() else { return };
 
-		// Eagerly refresh the server connection before starting the other
-		// daemon tasks so they don't race the first connection check and
-		// skip their initial iteration with `connected = false` (which
-		// would delay mailbox subscription by `slow_interval`).
-		let result = wallet.refresh_server_until_shutdown(&self.shutdown).await;
-		if let Err(ref e) = result {
-			warn!("Ark server refresh failed: {:#}", e);
+		// Replace the server connection before starting the other daemon
+		// tasks, so they don't race the first connection check and skip
+		// their initial iteration with `connected = false`.
+		//
+		// If that fails, the existing connection may have died, so it does
+		// not count as connected and the startup sync is skipped: a request
+		// on a dead connection hangs until its keepalive gives up. The
+		// mailbox process retries the replacement, and the periodic sync
+		// resumes once it succeeds.
+		if let Err(e) = wallet.reconnect_server_until_shutdown(&self.shutdown).await {
+			warn!("Ark server reconnect failed: {:#}", e);
+			self.connected.store(false, Ordering::Relaxed);
+			return;
 		}
-		let connected = wallet.inner.server.initialized();
-		self.connected.store(connected, Ordering::Relaxed);
+		self.connected.store(true, Ordering::Relaxed);
 
 		if self.shutdown.is_cancelled() { return; }
 		if !self.manual_sync {
@@ -472,16 +730,15 @@ impl DaemonProcess {
 			info!("Starting daemon for wallet {}", wallet.fingerprint());
 		}
 
-		self.run_startup_tasks().await;
-		if self.shutdown.is_cancelled() { return; }
-		trace!("Daemon startup tasks complete, starting background processes");
-
 		if self.manual_sync {
+			self.run_startup_tasks().await;
 			// In manual-sync mode only the server connection heartbeat keeps
 			// running; everything else must be triggered via the REST API.
 			info!("Daemon running in manual-sync mode; background sync disabled");
 			let _ = self.run_server_connection_check_process().await;
 		} else {
+			// Exit progression doesn't need the server, so it starts right away
+			// instead of waiting for the startup tasks.
 			#[cfg(not(feature = "wasm-web"))]
 			{
 				// Each loop runs in its own tokio task so that a panic in one
@@ -493,37 +750,55 @@ impl DaemonProcess {
 				let p3 = Arc::clone(&proc);
 				let p4 = Arc::clone(&proc);
 				let p5 = Arc::clone(&proc);
+				let p6 = Arc::clone(&proc);
 				let _ = futures::join!(
-					supervised("server-connection", move || {
-						let p = Arc::clone(&p1);
-						async move { p.run_server_connection_check_process().await }
-					}),
-					supervised("round-events", move || {
-						let p = Arc::clone(&p2);
-						async move { p.run_round_events_process().await }
-					}),
-					supervised("sync", move || {
-						let p = Arc::clone(&p3);
-						async move { p.run_sync_processes().await }
-					}),
 					supervised("exit-progress", move || {
 						let p = Arc::clone(&p4);
 						async move { p.run_exit_progress_process().await }
 					}),
-					supervised("mailbox", move || {
-						let p = Arc::clone(&p5);
-						async move { p.run_mailbox_messages_process().await }
-					}),
+					async {
+						proc.run_startup_tasks().await;
+						trace!("Daemon startup tasks complete, starting background processes");
+						futures::join!(
+							supervised("server-connection", move || {
+								let p = Arc::clone(&p1);
+								async move { p.run_server_connection_check_process().await }
+							}),
+							supervised("round-events", move || {
+								let p = Arc::clone(&p2);
+								async move { p.run_round_events_process().await }
+							}),
+							supervised("sync", move || {
+								let p = Arc::clone(&p3);
+								async move { p.run_sync_processes().await }
+							}),
+							supervised("mailbox", move || {
+								let p = Arc::clone(&p5);
+								async move { p.run_mailbox_messages_process().await }
+							}),
+							supervised("refresh-schedule", move || {
+								let p = Arc::clone(&p6);
+								async move { p.run_refresh_schedule_process().await }
+							}),
+						)
+					},
 				);
 			}
 			#[cfg(feature = "wasm-web")]
 			{
 				let _ = futures::join!(
-					self.run_server_connection_check_process(),
-					self.run_round_events_process(),
-					self.run_sync_processes(),
 					self.run_exit_progress_process(),
-					self.run_mailbox_messages_process(),
+					async {
+						self.run_startup_tasks().await;
+						trace!("Daemon startup tasks complete, starting background processes");
+						futures::join!(
+							self.run_server_connection_check_process(),
+							self.run_round_events_process(),
+							self.run_sync_processes(),
+							self.run_mailbox_messages_process(),
+							self.run_refresh_schedule_process(),
+						)
+					},
 				);
 			}
 		}
@@ -542,12 +817,37 @@ where
 	Fut: std::future::Future<Output = ()> + Send + 'static,
 {
 	loop {
-		match tokio::spawn(f()).await {
+		// Abort the task when this future is dropped, so
+		// aborting the daemon does not leave its tasks running.
+		let mut task = AbortOnDrop(tokio::spawn(f()));
+		match (&mut task.0).await {
 			Ok(()) => break,
 			Err(e) => {
 				warn!("Daemon task '{}' terminated unexpectedly, restarting: {e}", name);
 				bark_runtime::sleep(Duration::from_secs(1)).await;
 			},
 		}
+	}
+}
+
+/// Aborts the wrapped task when dropped.
+#[cfg(not(feature = "wasm-web"))]
+struct AbortOnDrop(JoinHandle<()>);
+
+#[cfg(not(feature = "wasm-web"))]
+impl Drop for AbortOnDrop {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
+/// Aborts the wrapped task when dropped.
+#[cfg(feature = "wasm-web")]
+struct AbortOnDrop(AbortHandle);
+
+#[cfg(feature = "wasm-web")]
+impl Drop for AbortOnDrop {
+	fn drop(&mut self) {
+		self.0.abort();
 	}
 }

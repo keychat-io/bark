@@ -93,7 +93,7 @@ use std::path::PathBuf;
 use anyhow::bail;
 use bitcoin::bip32::Fingerprint;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Errors from constructing a pid-lock-based [`LockManager`]
 /// ([`pid_flock::FlockPidLockManager`] or [`pid_fcntl::FcntlPidLockManager`]).
@@ -135,14 +135,14 @@ pub trait LockGuard: Send + Sync + std::fmt::Debug {}
 /// Acquire and release named locks.
 ///
 /// Implementations only need to provide [`try_lock`](Self::try_lock); the
-/// default [`lock`](Self::lock) polls it under a [`bark_runtime::timeout`].
+/// default [`lock`](Self::lock) polls it under a [`bark_runtime::timeout()`].
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait LockManager: Send + Sync + std::fmt::Debug {
 	/// Try to acquire the named lock without waiting. Returns `None` if
-	/// it is already held, the key is rejected by `validate_key`, or
-	/// the backend cannot acquire the lock for any other reason.
-	async fn try_lock(&self, key: &str) -> Option<Box<dyn LockGuard>>;
+	/// it is already held, and an error if the key is rejected by
+	/// `validate_key` or the backend fails.
+	async fn try_lock(&self, key: &str) -> anyhow::Result<Option<Box<dyn LockGuard>>>;
 
 	/// Acquire the named lock, polling [`try_lock`](Self::try_lock) until
 	/// it succeeds or `timeout` elapses.
@@ -155,14 +155,14 @@ pub trait LockManager: Send + Sync + std::fmt::Debug {
 	{
 		let result = bark_runtime::timeout(timeout, async {
 			loop {
-				if let Some(g) = self.try_lock(key).await {
-					return g;
+				if let Some(g) = self.try_lock(key).await? {
+					return Ok(g);
 				}
 				bark_runtime::sleep(POLL_INTERVAL).await;
 			}
 		}).await;
 		match result {
-			Ok(g) => Ok(g),
+			Ok(r) => r,
 			Err(_) => bail!("timed out acquiring lock {:?} after {:?}", key, timeout),
 		}
 	}
@@ -336,10 +336,10 @@ mod test {
 
 		for tb in managers() {
 			let g = tb.mgr.lock(KEY, TEST_TIMEOUT).await.unwrap();
-			let busy = tb.mgr.try_lock(KEY).await;
+			let busy = tb.mgr.try_lock(KEY).await.unwrap();
 			assert!(busy.is_none(), "{}: second try_lock should be blocked", tb.name);
 			drop(g);
-			let g2 = tb.mgr.try_lock(KEY).await;
+			let g2 = tb.mgr.try_lock(KEY).await.unwrap();
 			assert!(g2.is_some(), "{}: try_lock should succeed after release", tb.name);
 		}
 	}
@@ -412,7 +412,7 @@ mod test {
 				let barrier = Arc::clone(&barrier);
 				handles.push(tokio::spawn(async move {
 					barrier.wait().await;
-					let guard = mgr.try_lock("contested").await;
+					let guard = mgr.try_lock("contested").await.unwrap();
 					let acquired = guard.is_some();
 					if acquired {
 						bark_runtime::sleep(Duration::from_millis(100)).await;
@@ -437,28 +437,28 @@ mod test {
 	async fn reject_bad_keys() {
 		for tb in managers() {
 			// Empty.
-			assert!(tb.mgr.try_lock("").await.is_none(), "{}: empty", tb.name);
+			assert!(tb.mgr.try_lock("").await.is_err(), "{}: empty", tb.name);
 			// Disallowed character (path separator).
-			assert!(tb.mgr.try_lock("a/b").await.is_none(), "{}: slash", tb.name);
+			assert!(tb.mgr.try_lock("a/b").await.is_err(), "{}: slash", tb.name);
 			// Disallowed character (angle bracket).
-			assert!(tb.mgr.try_lock("a<b>").await.is_none(), "{}: angle", tb.name);
+			assert!(tb.mgr.try_lock("a<b>").await.is_err(), "{}: angle", tb.name);
 			// Disallowed start (dot).
-			assert!(tb.mgr.try_lock(".abc").await.is_none(), "{}: leading dot", tb.name);
+			assert!(tb.mgr.try_lock(".abc").await.is_err(), "{}: leading dot", tb.name);
 			// Disallowed start (underscore).
-			assert!(tb.mgr.try_lock("_abc").await.is_none(), "{}: leading underscore", tb.name);
+			assert!(tb.mgr.try_lock("_abc").await.is_err(), "{}: leading underscore", tb.name);
 			// Disallowed end (dash).
-			assert!(tb.mgr.try_lock("abc-").await.is_none(), "{}: trailing dash", tb.name);
+			assert!(tb.mgr.try_lock("abc-").await.is_err(), "{}: trailing dash", tb.name);
 			// Disallowed end (dot).
-			assert!(tb.mgr.try_lock("abc.").await.is_none(), "{}: trailing dot", tb.name);
+			assert!(tb.mgr.try_lock("abc.").await.is_err(), "{}: trailing dot", tb.name);
 			// Path-traversal sentinels.
-			assert!(tb.mgr.try_lock(".").await.is_none(), "{}: dot", tb.name);
-			assert!(tb.mgr.try_lock("..").await.is_none(), "{}: dotdot", tb.name);
+			assert!(tb.mgr.try_lock(".").await.is_err(), "{}: dot", tb.name);
+			assert!(tb.mgr.try_lock("..").await.is_err(), "{}: dotdot", tb.name);
 
 			// Allowed: bark's actual key shapes.
-			assert!(tb.mgr.try_lock("bark.lightning.send.42").await.is_some(),
+			assert!(tb.mgr.try_lock("bark.lightning.send.42").await.unwrap().is_some(),
 				"{}: bark.lightning.send.42 should be valid", tb.name);
 			// Allowed: digit start (hex wallet fingerprint).
-			assert!(tb.mgr.try_lock("01abcdef.round.7").await.is_some(),
+			assert!(tb.mgr.try_lock("01abcdef.round.7").await.unwrap().is_some(),
 				"{}: 01abcdef.round.7 should be valid", tb.name);
 		}
 	}
@@ -477,7 +477,7 @@ mod test {
 		let dir = tmp_dir();
 		let mgr = super::platform_default(Some(&dir), None)
 			.expect("platform_default should construct a manager");
-		let g = mgr.try_lock("bark.platform.default.test").await;
+		let g = mgr.try_lock("bark.platform.default.test").await.unwrap();
 		assert!(g.is_some(), "platform_default's manager should grant a fresh lock");
 		drop(g);
 		let _ = fs::remove_dir_all(&dir);

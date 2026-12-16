@@ -626,9 +626,9 @@ pub async fn emergency_exit_fee(
 			.map(ark::VtxoId::from_str)
 			.collect::<Result<Vec<_>, _>>()
 			.badarg("Invalid VTXO ID")?,
-		None => wallet.spendable_vtxos().await
-			.context("Failed to list spendable VTXOs")?
-			.into_iter().map(|v| v.vtxo.id()).collect(),
+		None => wallet.exit_mgr().entire_wallet_exit_vtxos().await
+			.context("Failed to list VTXOs to exit")?
+			.into_iter().map(|v| v.id()).collect(),
 	};
 
 	let fee_rate = match query.fee_rate_sat_per_vb {
@@ -713,9 +713,9 @@ pub async fn remaining_exit_transactions(
 			.map(ark::VtxoId::from_str)
 			.collect::<Result<Vec<_>, _>>()
 			.badarg("Invalid VTXO ID")?,
-		None => wallet.spendable_vtxos().await
-			.context("Failed to list spendable VTXOs")?
-			.into_iter().map(|v| v.vtxo.id()).collect(),
+		None => wallet.exit_mgr().entire_wallet_exit_vtxos().await
+			.context("Failed to list VTXOs to exit")?
+			.into_iter().map(|v| v.id()).collect(),
 	};
 
 	let result = wallet.remaining_exit_transactions(&vtxo_ids).await;
@@ -778,9 +778,9 @@ pub async fn exit_presign(
 			.map(|s| ark::VtxoId::from_str(s))
 			.collect::<Result<Vec<_>, _>>()
 			.badarg("Invalid VTXO ID")?,
-		None => wallet.spendable_vtxos().await
-			.context("Failed to list spendable VTXOs")?
-			.into_iter().map(|v| v.vtxo.id()).collect(),
+		None => wallet.exit_mgr().entire_wallet_exit_vtxos().await
+			.context("Failed to list VTXOs to exit")?
+			.into_iter().map(|v| v.id()).collect(),
 	};
 
 	let fee_rate = match body.fee_rate_sat_per_vb {
@@ -789,9 +789,6 @@ pub async fn exit_presign(
 		None => None,
 	};
 
-	// Sign against current funds and exit transaction statuses.
-	wallet.sync_onchain().await.context("error syncing on-chain wallet")?;
-	wallet.sync_exits().await.context("error syncing exits")?;
 	let result = wallet.presign_emergency_exit(&vtxo_ids, fee_rate).await;
 
 	let presigned = match &result {

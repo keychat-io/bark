@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Context;
 use bitcoin::hex::DisplayHex;
 use bitcoin::secp256k1::{Keypair, PublicKey};
@@ -13,6 +15,7 @@ use server_rpc::{protos, ServerConnection};
 use crate::actions::arkoor_send::{start_arkoor_send, ArkoorSend};
 use crate::actions::DriveMode;
 use crate::{VtxoDelivery, Wallet, WalletVtxo};
+use crate::actions::arkoor_receive::ArkoorReceive;
 use crate::movement::MovementId;
 
 /// The result of creating an arkoor transaction
@@ -229,7 +232,12 @@ impl Wallet {
 		change_pieces: Option<Vec<Amount>>,
 	) -> anyhow::Result<ArkoorCreateResult> {
 		let (mut srv, _) = self.require_server().await?;
-		let input_ids = inputs.into_iter().map(|v| v.id()).collect::<Vec<_>>();
+		let wallet_inputs = inputs.into_iter().collect::<Vec<_>>();
+		let input_ids = wallet_inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+		let unregistered_ids = wallet_inputs.iter()
+			.filter(|v| !v.registered)
+			.map(|v| v.id())
+			.collect::<HashSet<_>>();
 
 		// Hydrate the inputs to their full form: the arkoor builder needs
 		// the genesis chain and the server registration call sends the
@@ -237,17 +245,22 @@ impl Wallet {
 		let inputs = self.inner.db.get_full_vtxos(&input_ids).await
 			.context("failed to hydrate arkoor input vtxos")?;
 
-		// Pre-register the input chains so the post-cosign register call
-		// for the outputs finds a signed chain anchor:
+		// Pre-register unregistered input chains so the post-cosign register
+		// call for the outputs finds a signed chain anchor:
 		// register_vtxo_transactions validates a vtxo against its anchor's
 		// signed_tx in the DB, and boarded inputs sit unsigned in
 		// virtual_transaction (see register_board) until a
-		// register_vtxo_transactions call backfills them.
-		self.register_vtxo_transactions_with_server(&inputs).await
-			.context("failed to register arkoor input vtxo transactions with server")?;
+		// register_vtxo_transactions call backfills them. Inputs already
+		// marked `registered` skip this extra round trip.
+		if !unregistered_ids.is_empty() {
+			let unregistered_inputs = inputs.iter()
+				.filter(|v| unregistered_ids.contains(&v.id()));
+			self.register_vtxo_transactions_with_server(unregistered_inputs).await
+				.context("failed to register arkoor input vtxo transactions with server")?;
+		}
 
 		let change_pubkey = change_keypair.public_key();
-		if arkoor_dest.policy.user_pubkey() == change_pubkey {
+		if arkoor_dest.policy.user_pubkey() == Some(change_pubkey) {
 			return Err(anyhow!("Cannot create arkoor to same address as change").into());
 		}
 
@@ -352,8 +365,10 @@ impl Wallet {
 			.collect())
 	}
 
-	/// Drives every pending arkoor send forward by one step or to
-	/// completion if it's ready.
+	/// Drives every pending arkoor send until it parks, a step fails, or it finishes.
+	///
+	/// An error on one arkoor send is logged and does not stop the others.
+	/// It skips any arkoor send that another caller is already driving.
 	pub async fn sync_pending_arkoor_sends(&self) -> anyhow::Result<()> {
 		let pending = self.pending_arkoor_sends().await?;
 		if pending.is_empty() {
@@ -364,6 +379,28 @@ impl Wallet {
 			let id = send.id.clone();
 			if let Err(e) = self.drive_action::<ArkoorSend>(&id, DriveMode::UntilParkOrDone).await {
 				warn!("Failed to sync arkoor send {}: {:#}", id, e);
+			}
+		}
+		Ok(())
+	}
+
+	/// Returns every in-progress arkoor receive checkpoint.
+	pub async fn pending_arkoor_receives(&self) -> anyhow::Result<Vec<ArkoorReceive>> {
+		Ok(self.inner.db.get_all_wallet_action_checkpoints().await?
+			.into_iter()
+			.filter_map(|cp| cp.into_arkoor_receive())
+			.collect())
+	}
+
+	/// Drives every pending arkoor receive until it parks, a step fails, or it finishes.
+	///
+	/// An error on one arkoor receive is logged and does not stop the others.
+	/// It skips any arkoor receive that another caller is already driving.
+	pub async fn sync_pending_arkoor_receives(&self) -> anyhow::Result<()> {
+		for recv in self.pending_arkoor_receives().await? {
+			let id = recv.id();
+			if let Err(e) = self.drive_action::<ArkoorReceive>(&id, DriveMode::UntilParkOrDone).await {
+				warn!("Failed to sync arkoor receive {}: {:#}", id, e);
 			}
 		}
 		Ok(())

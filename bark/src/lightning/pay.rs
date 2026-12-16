@@ -107,9 +107,10 @@ impl Wallet {
 		Ok(vtxos)
 	}
 
-	/// Drives every pending lightning send forward by one step (or to
-	/// completion if it's ready). Each action runs to its next park
-	/// independently; errors on one don't stop the others.
+	/// Drives every pending Lightning send until it parks, a step fails, or it finishes.
+	///
+	/// An error on one Lightning send is logged and does not stop the others.
+	/// It skips any Lightning send that another caller is already driving.
 	pub async fn sync_pending_lightning_send_vtxos(&self) -> anyhow::Result<()> {
 		self.sync_lightning_send_actions(false).await
 	}
@@ -526,12 +527,19 @@ mod test {
 	use server_rpc::protos::mailbox_server::{LightningSendFinishedMessage, MailboxMessage};
 	use server_rpc::protos::mailbox_server::mailbox_message::Message as MailboxMessageKind;
 
+	use std::sync::Arc;
+
+	use tokio::sync::Notify;
+
 	use ark::VtxoId;
 	use ark::test_util::VTXO_VECTORS;
 	use bitcoin_ext::BlockHeight;
 
 	use crate::{NotificationStream, WalletNotification};
 	use crate::actions::lightning::pay::Htlcs;
+	use crate::actions::lightning::pay::Progress;
+	use crate::lock_manager::{LockGuard, LockManager};
+	use crate::lock_manager::memory::MemoryLockManager;
 	use crate::movement::{MovementId, MovementStatus};
 	use crate::movement::update::MovementUpdate;
 	use crate::subsystem::{LightningSendMovement, Subsystem};
@@ -678,6 +686,24 @@ mod test {
 		assert!(matches!(state, LightningSendState::Paid(_)), "{:?}", state);
 	}
 
+	/// Signals each attempt that finds its lock held.
+	#[derive(Debug)]
+	struct SignalContention {
+		inner: MemoryLockManager,
+		contended: Arc<Notify>,
+	}
+
+	#[async_trait::async_trait]
+	impl LockManager for SignalContention {
+		async fn try_lock(&self, key: &str) -> anyhow::Result<Option<Box<dyn LockGuard>>> {
+			let guard = self.inner.try_lock(key).await?;
+			if guard.is_none() {
+				self.contended.notify_one();
+			}
+			Ok(guard)
+		}
+	}
+
 	/// The notification that the server paid the invoice can arrive while a
 	/// drive holds the lock of the send: its status poll still saw the
 	/// payment pending, and it is about to park the send. The mailbox gets
@@ -685,12 +711,15 @@ mod test {
 	/// send after the drive parks.
 	#[tokio::test]
 	async fn notification_during_a_drive_settles_the_send_after_the_drive_parks() {
-		let (wallet, _conn) = Wallet::offline_for_test().await;
+		let contended = Arc::new(Notify::new());
+		let locks = SignalContention { inner: MemoryLockManager::new(), contended: contended.clone() };
+		let (wallet, _conn) = Wallet::offline_for_test_with_locks(Box::new(locks)).await;
 		let send = pending_send(&wallet).await;
 
-		let drive_guard = wallet.inner.lock_manager.try_lock(&send.send.id()).await.unwrap();
+		let drive_guard = wallet.inner.lock_manager.try_lock(&send.send.id()).await.unwrap().unwrap();
 		let drive_parks = async {
-			tokio::time::sleep(Duration::from_millis(100)).await;
+			// Park only once the mailbox waits for the lock.
+			contended.notified().await;
 			wallet.inner.db.upsert_wallet_action_checkpoint(&send.send.id(), &send.send.clone().into())
 				.await.unwrap();
 			drop(drive_guard);

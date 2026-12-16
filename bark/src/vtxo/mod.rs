@@ -94,7 +94,7 @@ pub enum VtxoValidationError {
 }
 
 impl Wallet {
-	/// Attempts to lock VTXOs with the given [VtxoId](ark::VtxoId) values.
+	/// Attempts to lock VTXOs with the given [VtxoId] values.
 	///
 	/// Only [VtxoStateKind::Spendable] vtxos can be locked; re-locking a
 	/// vtxo that is already in the exact target state (same holder) is a
@@ -172,6 +172,26 @@ impl Wallet {
 		Ok(unavailable)
 	}
 
+	/// The VTXOs of `vtxos` the wallet can no longer spend: spent, exited or
+	/// absent. A locked VTXO is not gone, because the lock can be released.
+	///
+	/// # Errors
+	/// - If a database error occurs.
+	pub(crate) async fn gone_vtxos(&self, vtxos: &[Vtxo<Full>]) -> anyhow::Result<Vec<VtxoId>> {
+		let mut gone = Vec::new();
+		for vtxo in vtxos.iter() {
+			let stored = self.inner.db.get_wallet_vtxo(vtxo.id()).await
+				.with_context(|| format!("error querying vtxo {}", vtxo.id()))?;
+			let spendable = stored.is_some_and(|v| matches!(
+				v.state, VtxoState::Spendable | VtxoState::Locked { .. },
+			));
+			if !spendable {
+				gone.push(vtxo.id());
+			}
+		}
+		Ok(gone)
+	}
+
 	/// Locks the VTXOs still available to `holder` as one atomic batch, and
 	/// returns the ones that are not.
 	///
@@ -222,7 +242,7 @@ impl Wallet {
 	}
 
 	/// Marks VTXOs as [VtxoState::Exited]. Called from the unilateral exit progression once
-	/// every exit transaction has been broadcast — at that point the VTXO is effectively gone
+	/// every exit transaction has confirmed — at that point the VTXO is effectively gone
 	/// from the protocol's view, but it shouldn't be confused with a forfeited VTXO.
 	///
 	/// This operation is idempotent: VTXOs already in [VtxoState::Exited] will remain exited
@@ -245,11 +265,11 @@ impl Wallet {
 	}
 
 	/// Updates the state set the [VtxoState] of VTXOs corresponding to each given
-	/// [VtxoId](ark::VtxoId) while validating if the transition is allowed based
+	/// [VtxoId] while validating if the transition is allowed based
 	/// on the current state and allowed transitions.
 	///
 	/// # Parameters
-	/// - `vtxos`: The [VtxoId](ark::VtxoId) of each [Vtxo] to update.
+	/// - `vtxos`: The [VtxoId] of each [Vtxo] to update.
 	/// - `state`: A reference to the new [VtxoState] that the VTXOs should be transitioned to.
 	/// - `allowed_states`: A slice of [VtxoStateKind] representing the permissible current states
 	///   from which the VTXOs are allowed to transition to the given `state`. If an empty
@@ -269,7 +289,12 @@ impl Wallet {
 		}
 
 		let ids: Vec<_> = vtxos.into_iter().map(|v| v.vtxo_id()).collect();
-		self.inner.db.update_vtxo_states_checked(&ids, state.clone(), allowed_states).await
+		self.inner.db.update_vtxo_states_checked(&ids, state.clone(), allowed_states).await?;
+		// A spendable VTXO needs a scheduled refresh.
+		if *state == VtxoState::Spendable {
+			self.refresh_manager().mark_dirty();
+		}
+		Ok(())
 	}
 
 	/// Stores the given collection of VTXOs in the wallet with an initial state of
@@ -356,6 +381,10 @@ impl Wallet {
 		} else {
 			debug!("Stored {} VTXOs", vtxos.len());
 			trace!("New VTXO IDs: {:?}", vtxos.into_iter().map(|(v, _)| v.id()).collect::<Vec<_>>());
+			// A spendable VTXO needs a scheduled refresh.
+			if *state == VtxoState::Spendable {
+				self.refresh_manager().mark_dirty();
+			}
 			Ok(())
 		}
 	}
@@ -383,7 +412,11 @@ impl Wallet {
 			return Ok(None);
 		}
 
-		let (_idx, keypair) = self.pubkey_keypair(&stored.vtxo.user_pubkey()).await?
+		let keypair = match stored.vtxo.user_pubkey() {
+			Some(pubkey) => self.pubkey_keypair(&pubkey).await?,
+			None => None,
+		};
+		let (_idx, keypair) = keypair
 			.with_context(|| format!("no key for vtxo {vtxo_id} in this wallet"))?;
 
 		let spend_state = self.fetch_vtxo_spend_state(vtxo_id, &keypair).await?;
@@ -413,15 +446,24 @@ impl Wallet {
 	/// locked by `holder` are silently skipped, so calling this
 	/// repeatedly is equivalent to calling it once and can safely be
 	/// retried after a crash mid-batch.
+	///
+	/// Every call makes a flush of the refresh schedule due, even if it
+	/// released nothing: every round that ends releases its inputs here.
 	pub async fn unlock_vtxos(
 		&self,
 		vtxos: impl IntoIterator<Item = impl VtxoRef>,
 		holder: Option<VtxoLockHolder>,
 	) -> anyhow::Result<()> {
+		let mut result = Ok(());
 		for v in vtxos {
-			self.inner.db.release_vtxo_lock(v.vtxo_id(), holder.as_ref()).await?;
+			if let Err(e) = self.inner.db.release_vtxo_lock(v.vtxo_id(), holder.as_ref()).await {
+				result = Err(e);
+				break;
+			}
 		}
-		Ok(())
+		// The releases before a failed one went through.
+		self.refresh_manager().mark_dirty();
+		result
 	}
 }
 

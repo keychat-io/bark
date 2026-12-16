@@ -54,6 +54,19 @@ check-no-nwc:
 	cargo check -p bark-cli --no-default-features \
 		--features tls-native-roots,barkd-swagger-ui --tests
 
+# bark-ffi builds no binding layer by default, so the workspace build only
+# compiles its shared core. Each layer is checked here, with and without NWC.
+check-ffi:
+	cargo check -p bark-ffi --features uniffi --tests
+	cargo check -p bark-ffi --features uniffi,nwc --tests
+	cargo check -p bark-ffi --features wasm-web --target wasm32-unknown-unknown
+	cargo check -p bark-ffi --features wasm-web,nwc --target wasm32-unknown-unknown
+
+# The bark-ffi tests run on the uniffi layer only.
+test-ffi:
+	cargo test -p bark-ffi --features uniffi
+	cargo test -p bark-ffi --features uniffi,nwc
+
 check-lib-arithmetic:
 	cargo clippy -p ark-lib --tests
 
@@ -84,7 +97,7 @@ check-use-bark-as-dependency:
 	cargo init barktest
 	cd barktest && cargo add bark-wallet && cargo update && cargo build
 
-checks: prechecks check-lib-arithmetic check-wasm-tests check-wasm-nwc check-no-nwc check
+checks: prechecks check-lib-arithmetic check-wasm-tests check-wasm-nwc check-no-nwc check-ffi check
 
 check-commits:
 	bash contrib/check-commits.sh
@@ -100,11 +113,11 @@ build-ci:
 build-unit-tests-ci:
 	cargo nextest archive --cargo-profile ci --workspace --exclude ark-testing \
 		--features bark-wallet/nwc \
-		--archive-file {{CARGO_TARGET}}/ci/unit-tests.tar.zst --zstd-level 19
+		--archive-file {{CARGO_TARGET}}/ci/unit-tests.tar.zst --zstd-level 3
 
 build-integration-tests-ci:
 	cargo nextest archive --cargo-profile ci --package ark-testing \
-		--archive-file {{CARGO_TARGET}}/ci/integration-tests.tar.zst --zstd-level 19
+		--archive-file {{CARGO_TARGET}}/ci/integration-tests.tar.zst --zstd-level 3
 
 build-bins:
 	cargo build --workspace --bins
@@ -193,7 +206,7 @@ alias int-server-migrations := test-integration-server-migrations
 # migration doesn't strand an in-flight payment. See
 # contrib/agents/skills/upgrade-tests.md.
 #
-#   OLD_BARK_EXEC=$(python3 contrib/fetch-bark-release.py --version 0.8.1) \
+#   OLD_BARK_EXEC=$(python3 contrib/fetch-bark-release.py --version 0.9.0) \
 #     just int-upgrade
 #
 # USE_FILESTORE=1 runs the same upgrades on the filestore backend. TEST is a
@@ -421,7 +434,12 @@ generate-bark-rest-client: dump-bark-rest-openapi-schema
 		--package-name bark-rest-client \
 		--artifact-version "$BARK_REST_VERSION" \
 		--additional-properties packageVersion="$BARK_REST_VERSION" \
+		--type-mappings DateTime=String \
 		--additional-properties reqwestDefaultFeatures="rustls"
+	# The template always lists chrono and serde_with. Nothing uses them: dates
+	# are strings and the models come from bark-json. serde_with pulls chrono
+	# into Cargo.lock.
+	sed -i -e '/^chrono = /d' -e '/^serde_with = /d' {{BARK_REST_CLIENT_DIR}}/Cargo.toml
 	# reqwest's rustls feature brings the aws-lc backend while bark uses ring;
 	# users of this feature install a ring provider themselves. Added before
 	# cargo add, which resolves the workspace and bark-cli needs the feature.
@@ -532,7 +550,7 @@ release-new-version NEW_VERSION: (bump-workspace-versions NEW_VERSION) generate-
 # `build-msrv-lib` is invoked separately from the Dockerfile because it needs
 # the .#msrv-lib nix shell rather than .#default.
 [doc("pre-run every CI recipe so the CI base image ships with a warm build cache")]
-ci-warmup: check build check-fuzz check-release check-bark-as-libs test-doc test-bark-wasm-indexed-db build-bark-wasm build-lib-wasm-release check-lib-arithmetic check-use-bark-as-dependency build-unit-tests-ci build-ci
+ci-warmup: check build check-fuzz check-release check-bark-as-libs check-ffi test-ffi test-doc test-bark-wasm-indexed-db build-bark-wasm build-lib-wasm-release check-lib-arithmetic check-use-bark-as-dependency build-unit-tests-ci build-ci
 
 [doc("build the dev shells and all flake packages and push them to the bark cachix cache")]
 cachix-push: cachix-push-shells cachix-push-packages

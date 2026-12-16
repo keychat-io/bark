@@ -20,6 +20,7 @@ Method | HTTP request | Description
 [**next_round**](WalletApi.md#next_round) | **GET** /api/v1/wallet/next-round | Get next round time
 [**offboard_all**](WalletApi.md#offboard_all) | **POST** /api/v1/wallet/offboard/all | Offboard all VTXOs
 [**offboard_vtxos**](WalletApi.md#offboard_vtxos) | **POST** /api/v1/wallet/offboard/vtxos | Offboard specific VTXOs
+[**parse_destination**](WalletApi.md#parse_destination) | **POST** /api/v1/wallet/parse-destination | Parse a payment destination
 [**peek_address**](WalletApi.md#peek_address) | **GET** /api/v1/wallet/addresses/index/{index} | Get Ark address by index
 [**pending_rounds**](WalletApi.md#pending_rounds) | **GET** /api/v1/wallet/rounds | List round participations
 [**refresh_all**](WalletApi.md#refresh_all) | **POST** /api/v1/wallet/refresh/all | Refresh all VTXOs
@@ -41,7 +42,7 @@ Method | HTTP request | Description
 > models::ArkAddressResponse address()
 Generate Ark address
 
-Generates a new Ark receiving address. Each call returns the next unused address from the wallet's HD keychain.
+Generates a new Ark receiving address. Each call derives a new address from the wallet's HD keychain, also when earlier addresses are unused.
 
 ### Parameters
 
@@ -180,7 +181,7 @@ This endpoint does not need any parameter.
 > models::CreateWalletResponse create_wallet(create_wallet_request)
 Create a wallet
 
-Creates a new wallet with the specified Ark server and chain source configuration. Fails if a wallet already exists. Returns the wallet fingerprint on success.
+Creates a new wallet on the specified network. The Ark server and the chain source are optional when the network has a default: barkd has a default Ark server for mainnet and signet, and a default chain source for mainnet, signet and mutinynet. If the request has no `mnemonic`, barkd generates a 12-word seed phrase. barkd writes the seed phrase to the `mnemonic` file in the datadir. The response contains only the wallet fingerprint, not the seed phrase. `POST /api/v1/wallet` is an alias of this endpoint.
 
 ### Parameters
 
@@ -490,6 +491,36 @@ Name | Type | Description  | Required | Notes
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
 
+## parse_destination
+
+> models::ParseDestinationResponse parse_destination(parse_destination_request)
+Parse a payment destination
+
+Parses a destination the same way the `send` endpoint does, without paying it, and lists every payment method it offers. Accepts an Ark address, BOLT11 invoice, BOLT12 offer, Lightning address, LNURL, bitcoin address, or BIP 321 URI. A BIP 321 URI can offer several methods, grouped by type rather than in URI order; the other formats offer one. Each option lists the problems that make it unusable, each with a `code` such as `network_mismatch`, and tells whether `send` needs an `amount_sat` or accepts a comment for it. Pass an option's `kind` as `method` to `send` to pay with that kind of option; when the destination offers several usable options of the same kind, `send` pays the first one. An option without a `kind` can't be paid with `send`. The option marked `is_default` is the one `send` picks without a `method`.
+
+### Parameters
+
+
+Name | Type | Description  | Required | Notes
+------------- | ------------- | ------------- | ------------- | -------------
+**parse_destination_request** | [**ParseDestinationRequest**](ParseDestinationRequest.md) |  | [required] |
+
+### Return type
+
+[**models::ParseDestinationResponse**](ParseDestinationResponse.md)
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+- **Content-Type**: application/json
+- **Accept**: application/json
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+
 ## peek_address
 
 > models::ArkAddressResponse peek_address(index)
@@ -552,7 +583,7 @@ This endpoint does not need any parameter.
 > models::PendingRoundInfo refresh_all()
 Refresh all VTXOs
 
-Registers all spendable VTXOs for refresh in the next Ark round. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.
+Registers the spendable VTXOs for refresh in the next Ark round, as many as one round participation holds, soonest expiry first: the server limits its number of inputs and the amount of its output, and the rest stays scheduled for a delegated refresh. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.
 
 ### Parameters
 
@@ -579,7 +610,7 @@ This endpoint does not need any parameter.
 > models::PendingRoundInfo refresh_counterparty()
 Refresh received VTXOs
 
-Registers all out-of-round VTXOs held by the wallet for refresh in the next Ark round. Refreshing replaces out-of-round VTXOs under arkoor trust assumptions with trustless, in-round VTXOs. Out-of-round VTXOs whose entire transaction chain originates from your own in-round VTXOs are excluded. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.
+Registers the out-of-round VTXOs held by the wallet for refresh in the next Ark round, as many as one round participation holds, soonest expiry first. Refreshing replaces out-of-round VTXOs under arkoor trust assumptions with trustless, in-round VTXOs. Out-of-round VTXOs whose entire transaction chain originates from your own in-round VTXOs are excluded. Every VTXO that is due for a refresh comes along: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit, as far as the participation has room. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.
 
 ### Parameters
 
@@ -606,7 +637,7 @@ This endpoint does not need any parameter.
 > models::PendingRoundInfo refresh_delegated(delegated_refresh_request)
 Refresh VTXOs in delegated mode
 
-Registers the specified VTXOs for refresh as a delegated participation: the wallet hands the server a signed participation and the server carries it through the round, so the wallet doesn't need to follow the round interactively. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry.  Set `height` to schedule the refresh for a future block height: the refresh fee is priced at that height and the server includes the participation in the first round once the chain tip reaches it. When `height` is omitted, the participation is eligible for the next round. Use the `rounds` endpoint to track progress.
+Registers the specified VTXOs for refresh as a delegated participation: the wallet hands the server a signed participation and the server carries it through the round, so the wallet doesn't need to follow the round interactively. The input VTXOs are only locked once the server has issued the round, and are forfeited once it completes, yielding new VTXOs with a fresh expiry.  When `height` is omitted, the participation is eligible for the next round, and every VTXO that is due for a refresh comes along: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit. Set `height` to schedule the refresh for a future block height instead: the refresh fee is priced at that height and the server includes the participation in the first round once the chain tip reaches it. The wallet keeps a delegated refresh scheduled for every VTXO it holds anyway, so a VTXO already scheduled for an earlier height keeps that schedule, and the returned participation is the one holding the first specified VTXO. Use the `rounds` endpoint to track progress.
 
 ### Parameters
 
@@ -636,7 +667,7 @@ Name | Type | Description  | Required | Notes
 > models::PendingRoundInfo refresh_vtxos(refresh_request)
 Refresh specific VTXOs
 
-Registers the specified VTXOs for refresh in the next Ark round. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.
+Registers the specified VTXOs for refresh in the next Ark round, along with every VTXO that is due for a refresh: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit, as far as one round participation holds them next to the specified ones. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.
 
 ### Parameters
 
@@ -743,7 +774,7 @@ This endpoint does not need any parameter.
 ### HTTP request headers
 
 - **Content-Type**: Not defined
-- **Accept**: Not defined
+- **Accept**: application/json
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

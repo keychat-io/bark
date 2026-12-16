@@ -17,7 +17,6 @@ use ark::ProtocolEncoding;
 use bark::{ImportVtxoError, LightningSendOptions};
 use bark::payment_request::PaymentInitOutput;
 use bark::round::RoundStatus;
-use bark::subsystem::RoundMovement;
 use bark::vtxo::VtxoFilter;
 use bark_json::web::PendingRoundInfo;
 
@@ -25,8 +24,11 @@ use crate::{ServerState, ServerWallet, error};
 use crate::error::{ContextExt, HandlerResult, badarg, not_found, unprocessable};
 
 pub fn router() -> Router<Arc<ServerState>> {
+	// The `allow(deprecated)` is for the `movements` and `history` handlers.
 	#[allow(deprecated)]
 	Router::new()
+		// `POST /` is the same handler as `POST /create`. The OpenAPI spec
+		// lists only `/create`.
 		.route("/", get(wallet_exists).post(create_wallet).delete(wallet_delete))
 		.route("/connected", get(connected))
 		.route("/create", post(create_wallet))
@@ -44,6 +46,7 @@ pub fn router() -> Router<Arc<ServerState>> {
 		.route("/movements", get(movements))
 		.route("/history", get(history))
 		.route("/send", post(send))
+		.route("/parse-destination", post(parse_destination))
 		.route("/refresh/vtxos", post(refresh_vtxos))
 		.route("/refresh/delegated/vtxos", post(refresh_delegated))
 		.route("/refresh/all", post(refresh_all))
@@ -78,6 +81,7 @@ pub fn router() -> Router<Arc<ServerState>> {
 		movements,
 		history,
 		send,
+		parse_destination,
 		refresh_vtxos,
 		refresh_delegated,
 		refresh_all,
@@ -113,6 +117,12 @@ pub fn router() -> Router<Arc<ServerState>> {
 		bark_json::web::SendRequest,
 		bark_json::web::PaymentMethodKind,
 		bark_json::web::SendResponse,
+		bark_json::web::ParseDestinationRequest,
+		bark_json::web::ParseDestinationResponse,
+		bark_json::web::PaymentOption,
+		bark_json::web::PaymentOptionError,
+		bark_json::web::PaymentOptionErrorCode,
+		bark_json::movements::PaymentMethod,
 		bark_json::web::RefreshRequest,
 		bark_json::web::DelegatedRefreshRequest,
 		bark_json::web::OffboardVtxosRequest,
@@ -248,11 +258,16 @@ pub async fn wallet_delete(
 	summary = "Create a wallet",
 	responses(
 		(status = 200, description = "Wallet created successfully", body = bark_json::web::CreateWalletResponse),
+		(status = 400, description = "A wallet already exists, or the seed phrase is invalid", body = error::BadRequestError),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
-	description = "Creates a new wallet with the specified Ark server and chain source \
-		configuration. Fails if a wallet already exists. Returns the wallet fingerprint \
-		on success.",
+	description = "Creates a new wallet on the specified network. The Ark server and the \
+		chain source are optional when the network has a default: barkd has a default Ark \
+		server for mainnet and signet, and a default chain source for mainnet, signet and \
+		mutinynet. If the request has no `mnemonic`, barkd generates a 12-word seed phrase. \
+		barkd writes the seed phrase to the `mnemonic` file in the datadir. The response \
+		contains only the wallet fingerprint, not the seed phrase. \
+		`POST /api/v1/wallet` is an alias of this endpoint.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -374,7 +389,9 @@ pub async fn next_round(
 ) -> HandlerResult<Json<bark_json::cli::NextRoundStart>> {
 	let wallet = state.require_wallet()?;
 	let time = wallet.next_round_start_time().await?;
-	Ok(axum::Json(bark_json::cli::NextRoundStart { start_time: time.into() }))
+	let start_time = jiff::Timestamp::try_from(time)
+		.context("next round start time out of range")?;
+	Ok(axum::Json(bark_json::cli::NextRoundStart { start_time }))
 }
 
 #[utoipa::path(
@@ -385,8 +402,8 @@ pub async fn next_round(
 		(status = 200, description = "Returns the Ark address", body = bark_json::web::ArkAddressResponse),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
-	description = "Generates a new Ark receiving address. Each call returns the next unused \
-		address from the wallet's HD keychain.",
+	description = "Generates a new Ark receiving address. Each call derives a new \
+		address from the wallet's HD keychain, also when earlier addresses are unused.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -706,7 +723,7 @@ pub async fn pending_rounds(
 			continue;
 		};
 
-		let sync = round.state_mut().sync(&wallet).await;
+		let sync = round.sync(&wallet).await;
 		infos.push(PendingRoundInfo::new(&round, sync));
 	}
 	Ok(axum::Json(infos))
@@ -798,6 +815,63 @@ pub async fn send(
 
 #[utoipa::path(
 	post,
+	path = "/parse-destination",
+	summary = "Parse a payment destination",
+	request_body = bark_json::web::ParseDestinationRequest,
+	responses(
+		(status = 200, description = "Returns the payment methods the destination offers",
+			body = bark_json::web::ParseDestinationResponse),
+		(status = 400, description = "The destination is not a valid payment string",
+			body = error::BadRequestError),
+		(status = 500, description = "Internal server error", body = error::InternalServerError)
+	),
+	description = "Parses a destination the same way the `send` endpoint does, without \
+		paying it, and lists every payment method it offers. Accepts an Ark address, BOLT11 \
+		invoice, BOLT12 offer, Lightning address, LNURL, bitcoin address, or BIP 321 URI. \
+		A BIP 321 URI can offer several methods, grouped by type rather than in URI order; \
+		the other formats offer one. Each option lists the problems that make it unusable, \
+		each with a `code` such as `network_mismatch`, and tells whether `send` needs an \
+		`amount_sat` or accepts a comment for it. Pass an option's `kind` as `method` to \
+		`send` to pay with that kind of option; when the destination offers several usable \
+		options of the same kind, `send` pays the first one. An option without a `kind` \
+		can't be paid with `send`. The option marked `is_default` is the one `send` picks \
+		without a `method`.",
+	tag = "wallet"
+)]
+#[debug_handler]
+pub async fn parse_destination(
+	State(state): State<Arc<ServerState>>,
+	Json(body): Json<bark_json::web::ParseDestinationRequest>,
+) -> HandlerResult<Json<bark_json::web::ParseDestinationResponse>> {
+	let wallet = state.require_wallet()?;
+
+	let request = match wallet.parse_payment_request(&body.destination).await {
+		Ok(request) => request,
+		Err(e) => badarg!("invalid destination: {:#}", e),
+	};
+
+	let default = request.default_option();
+	let options = request.options.iter()
+		.map(|o| bark_json::web::PaymentOption {
+			method: o.method.clone().into(),
+			kind: bark_json::web::PaymentMethodKind::of(&o.method),
+			is_default: default.is_some_and(|d| std::ptr::eq(d, o)),
+			requires_amount: request.amount.is_none() && o.method.requires_amount(),
+			supports_comment: o.method.supports_comment(),
+			errors: o.errors.iter().map(From::from).collect(),
+		})
+		.collect::<Vec<_>>();
+
+	Ok(axum::Json(bark_json::web::ParseDestinationResponse {
+		amount_sat: request.amount.map(|a| a.to_sat()),
+		label: request.label,
+		message: request.message,
+		options,
+	}))
+}
+
+#[utoipa::path(
+	post,
 	path = "/refresh/vtxos",
 	summary = "Refresh specific VTXOs",
 	request_body = bark_json::web::RefreshRequest,
@@ -808,11 +882,13 @@ pub async fn send(
 		(status = 404, description = "One the VTXOs wasn't found", body = error::NotFoundError),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
-	description = "Registers the specified VTXOs for refresh in the next Ark round. The \
-		input VTXOs are locked immediately and will be forfeited once the round completes, \
-		yielding new VTXOs with a fresh expiry. The background daemon automatically \
-		participates in the round and progresses it to completion. Use the `rounds` \
-		endpoint to track progress.",
+	description = "Registers the specified VTXOs for refresh in the next Ark round, along \
+		with every VTXO that is due for a refresh: close to its expiry, too deep for the \
+		server to accept as an out-of-round input, or uneconomical to exit, as far as one \
+		round participation holds them next to the specified ones. The input VTXOs \
+		are locked immediately and will be forfeited once the round completes, yielding new \
+		VTXOs with a fresh expiry. The background daemon automatically participates in the \
+		round and progresses it to completion. Use the `rounds` endpoint to track progress.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -831,17 +907,12 @@ pub async fn refresh_vtxos(
 		.map(|s| ark::VtxoId::from_str(&s).badarg("Invalid VTXO id"))
 		.collect::<Result<Vec<_>, _>>()?;
 
-	let participation = wallet
-		.build_refresh_participation(vtxo_ids).await
-		.context("Failed to build round participation")?;
+	let round = wallet.join_next_round_refresh(vtxo_ids).await
+		.context("Failed to register the refresh")?;
 
-	match participation {
-		Some(participation) => {
-			let mut round = wallet
-				.join_next_round(participation, Some(RoundMovement::Refresh)).await
-				.context("Failed to store round participation")?;
-
-			let sync = round.state_mut().sync(&wallet).await;
+	match round {
+		Some(mut round) => {
+			let sync = round.sync(&wallet).await;
 			Ok(axum::Json(PendingRoundInfo::new(&round, sync)))
 		}
 		None => {
@@ -865,12 +936,17 @@ pub async fn refresh_vtxos(
 	description = "Registers the specified VTXOs for refresh as a delegated participation: \
 		the wallet hands the server a signed participation and the server carries it through \
 		the round, so the wallet doesn't need to follow the round interactively. The input \
-		VTXOs are locked immediately and will be forfeited once the round completes, yielding \
-		new VTXOs with a fresh expiry.\n\n\
-		Set `height` to schedule the refresh for a future block height: the refresh fee is \
-		priced at that height and the server includes the participation in the first round \
-		once the chain tip reaches it. When `height` is omitted, the participation is \
-		eligible for the next round. Use the `rounds` endpoint to track progress.",
+		VTXOs are only locked once the server has issued the round, and are forfeited once \
+		it completes, yielding new VTXOs with a fresh expiry.\n\n\
+		When `height` is omitted, the participation is eligible for the next round, and \
+		every VTXO that is due for a refresh comes along: close to its expiry, too deep for \
+		the server to accept as an out-of-round input, or uneconomical to exit. Set `height` \
+		to schedule the refresh for a future block height instead: the refresh fee is priced \
+		at that height and the server includes the participation in the first round once the \
+		chain tip reaches it. The wallet keeps a delegated refresh scheduled for every VTXO \
+		it holds anyway, so a VTXO already scheduled for an earlier height keeps that \
+		schedule, and the returned participation is the one holding the first specified VTXO. \
+		Use the `rounds` endpoint to track progress.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -910,7 +986,10 @@ pub async fn refresh_delegated(
 		(status = 200, description = "Returns the refresh result", body = bark_json::web::PendingRoundInfo),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
-	description = "Registers all spendable VTXOs for refresh in the next Ark round. The \
+	description = "Registers the spendable VTXOs for refresh in the next Ark round, as \
+		many as one round participation holds, soonest expiry first: the server limits its \
+		number of inputs and the amount of its output, and the rest stays scheduled for a \
+		delegated refresh. The \
 		input VTXOs are locked immediately and will be forfeited once the round completes, \
 		yielding new VTXOs with a fresh expiry. The background daemon automatically \
 		participates in the round and progresses it to completion. Use the `rounds` \
@@ -925,19 +1004,17 @@ pub async fn refresh_all(
 
 	let vtxos = wallet
 		.spendable_vtxos().await
-		.context("Failed to get spendable VTXOs")?;
+		.context("Failed to get spendable VTXOs")?
+		.into_iter().map(|v| v.id()).collect::<Vec<_>>();
+	let vtxos = wallet.vtxos_within_participation_limits(vtxos).await
+		.context("Failed to select the VTXOs to refresh")?;
 
-	let participation = wallet
-		.build_refresh_participation(vtxos).await
-		.context("Failed to build round participation")?;
+	let round = wallet.join_next_round_refresh(vtxos).await
+		.context("Failed to register the refresh")?;
 
-	match participation {
-		Some(participation) => {
-			let mut round = wallet
-				.join_next_round(participation, Some(RoundMovement::Refresh)).await
-				.context("Failed to store round participation")?;
-
-			let sync = round.state_mut().sync(&wallet).await;
+	match round {
+		Some(mut round) => {
+			let sync = round.sync(&wallet).await;
 			Ok(axum::Json(PendingRoundInfo::new(&round, sync)))
 		}
 		None => {
@@ -955,10 +1032,14 @@ pub async fn refresh_all(
 		(status = 404, description = "There is no VTXO to refresh", body = error::NotFoundError),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
-	description = "Registers all out-of-round VTXOs held by the wallet for refresh in the \
-		next Ark round. Refreshing replaces out-of-round VTXOs under arkoor trust \
+	description = "Registers the out-of-round VTXOs held by the wallet for refresh in the \
+		next Ark round, as many as one round participation holds, soonest expiry first. \
+		Refreshing replaces out-of-round VTXOs under arkoor trust \
 		assumptions with trustless, in-round VTXOs. Out-of-round VTXOs whose entire \
-		transaction chain originates from your own in-round VTXOs are excluded. The \
+		transaction chain originates from your own in-round VTXOs are excluded. Every \
+		VTXO that is due for a refresh comes along: close to its expiry, too deep for \
+		the server to accept as an out-of-round input, or uneconomical to exit, as far \
+		as the participation has room. The \
 		background daemon automatically participates in the round and progresses it \
 		to completion. Use the `rounds` endpoint to track progress.",
 	tag = "wallet"
@@ -972,19 +1053,20 @@ pub async fn refresh_counterparty(
 	let filter = VtxoFilter::new(&wallet).counterparty();
 	let vtxos = wallet
 		.spendable_vtxos_with(&filter).await
-		.context("Failed to get VTXOs")?;
+		.context("Failed to get VTXOs")?
+		.into_iter().map(|v| v.id()).collect::<Vec<_>>();
+	let vtxos = wallet.vtxos_within_participation_limits(vtxos).await
+		.context("Failed to select the VTXOs to refresh")?;
+	if vtxos.is_empty() {
+		not_found!(Vec::<String>::new(), "No VTXO to refresh");
+	}
 
-	let participation = wallet
-		.build_refresh_participation(vtxos).await
-		.context("Failed to build round participation")?;
+	let round = wallet.join_next_round_refresh(vtxos).await
+		.context("Failed to register the refresh")?;
 
-	match participation {
-		Some(participation) => {
-			let mut round = wallet
-				.join_next_round(participation, Some(RoundMovement::Refresh)).await
-				.context("Failed to store round participation")?;
-
-			let sync = round.state_mut().sync(&wallet).await;
+	match round {
+		Some(mut round) => {
+			let sync = round.sync(&wallet).await;
 			Ok(axum::Json(PendingRoundInfo::new(&round, sync)))
 		}
 		None => {

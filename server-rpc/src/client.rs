@@ -42,7 +42,7 @@ use tonic::service::interceptor::{InterceptedService, Interceptor};
 use ark::ArkInfo;
 
 use crate::{
-	mailbox, protos, ArkServiceClient, ConvertError, RequestExt,
+	board, mailbox, protos, ArkServiceClient, ConvertError, RequestExt,
 	MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
 };
 
@@ -54,12 +54,6 @@ compile_error!("features `tonic-native` and `tonic-web` are mutually exclusive")
 compile_error!("the `socks5-proxy` feature is only usable in conjunction with `tonic-native`");
 
 
-/// The HTTP header used for private server access tokens
-#[deprecated(
-	since = "0.2.4",
-	note = "access tokens are not enforced by the server; this header will be removed",
-)]
-pub const ACCESS_TOKEN_HEADER: &str = "ark-access-token";
 /// The HTTP header used to identify the client implementation.
 ///
 /// We use `x-user-agent` rather than `user-agent` because browsers control the
@@ -173,13 +167,46 @@ mod transport {
 
 #[cfg(feature = "tonic-web")]
 mod transport {
-	use super::CreateEndpointError;
-	use tonic_web_wasm_client::Client as WasmClient;
+	use std::future::Future;
+	use std::pin::Pin;
+	use std::task::{Context, Poll};
 
-	pub type Transport = WasmClient;
+	use http::{Request, Response};
+	use tonic::body::Body;
+	use tonic::codegen::{Service, StdError};
+	use tonic_web_wasm_client::{Client as WasmClient, ResponseBody};
+
+	use super::{CreateEndpointError, DEFAULT_REQUEST_TIMEOUT};
+
+	/// The grpc-web client, giving up on a request whose
+	/// response has not started within [DEFAULT_REQUEST_TIMEOUT].
+	///
+	/// The native transport enforces each request's `grpc-timeout` header
+	/// itself, while the grpc-web client only sends it to the server, which
+	/// cannot end a request whose connection died. As on native, the timeout
+	/// stops once the response starts, so a stream runs for as long as it lasts.
+	#[derive(Debug, Clone)]
+	pub struct Transport(WasmClient);
 
 	pub async fn connect(address: &str) -> Result<Transport, CreateEndpointError> {
-		Ok(tonic_web_wasm_client::Client::new(address.to_string()))
+		Ok(Transport(WasmClient::new(address.to_string())))
+	}
+
+	impl Service<Request<Body>> for Transport {
+		type Response = Response<ResponseBody>;
+		type Error = StdError;
+		type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>>>>;
+
+		fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn call(&mut self, req: Request<Body>) -> Self::Future {
+			let call = self.0.call(req);
+			Box::pin(async move {
+				Ok(bark_runtime::timeout(DEFAULT_REQUEST_TIMEOUT, call).await??)
+			})
+		}
 	}
 }
 
@@ -250,12 +277,6 @@ pub enum CreateEndpointError {
 pub enum ConnectError {
 	#[error("missing info '{0}' to connect")]
 	MissingInfo(&'static str),
-	#[deprecated(
-		since = "0.2.4",
-		note = "access tokens are not enforced by the server; this variant will be removed",
-	)]
-	#[error("invalid access token: {0}")]
-	InvalidAccessToken(#[source] InvalidMetadataValue),
 	#[error("invalid user agent: {0}")]
 	InvalidUserAgent(#[source] InvalidMetadataValue),
 	#[error(transparent)]
@@ -304,13 +325,11 @@ impl tonic::service::Interceptor for ProtocolVersionInterceptor {
 ///
 /// - pver: the negotiated protocol version
 /// - if no timeout is set yet, it sets [DEFAULT_REQUEST_TIMEOUT]
-/// - access_token: the access token to use for private servers
 /// - user_agent: client identifier sent on every RPC so the server can
 ///   attribute traffic per implementation (see [USER_AGENT_HEADER]).
 #[derive(Clone)]
 pub struct ArkServiceInterceptor {
 	pver: Option<u64>,
-	access_token: Option<AsciiMetadataValue>,
 	user_agent: AsciiMetadataValue,
 }
 
@@ -319,10 +338,6 @@ impl tonic::service::Interceptor for ArkServiceInterceptor {
 		req.set_default_timeout(DEFAULT_REQUEST_TIMEOUT);
 		if let Some(pver) = self.pver {
 			req.set_pver(pver);
-		}
-		if let Some(ref access_token) = self.access_token {
-			#[allow(deprecated)]
-			req.metadata_mut().insert(ACCESS_TOKEN_HEADER, access_token.clone());
 		}
 		req.metadata_mut().insert(USER_AGENT_HEADER, self.user_agent.clone());
 		Ok(req)
@@ -366,7 +381,6 @@ pub struct ServerConnectionBuilder {
 	network: Option<Network>,
 	#[cfg(feature = "socks5-proxy")]
 	proxy: Option<String>,
-	access_token: Option<String>,
 	user_agent: Option<String>,
 }
 
@@ -384,15 +398,6 @@ impl ServerConnectionBuilder {
 	#[cfg(feature = "socks5-proxy")]
 	pub fn proxy(mut self, proxy: impl Into<String>) -> Self {
 		self.proxy = Some(proxy.into());
-		self
-	}
-
-	#[deprecated(
-		since = "0.2.4",
-		note = "access tokens are not enforced by the server; this method will be removed",
-	)]
-	pub fn access_token(mut self, access_token: impl Into<String>) -> Self {
-		self.access_token = Some(access_token.into());
 		self
 	}
 
@@ -424,6 +429,8 @@ pub struct ServerConnection {
 	pub client: ArkServiceClient<InterceptedService<transport::Transport, ArkServiceInterceptor>>,
 	/// The mailbox gRPC client to call mailbox RPCs.
 	pub mailbox_client: mailbox::MailboxServiceClient<InterceptedService<transport::Transport, ArkServiceInterceptor>>,
+	/// The board gRPC client to call board RPCs.
+	pub board_client: board::BoardServiceClient<InterceptedService<transport::Transport, ArkServiceInterceptor>>,
 }
 
 impl ServerConnection {
@@ -475,11 +482,6 @@ impl ServerConnection {
 
 		let mut interceptor = ArkServiceInterceptor {
 			pver: None,
-			#[allow(deprecated)]
-			access_token: builder.access_token
-				.map(AsciiMetadataValue::try_from)
-				.transpose()
-				.map_err(ConnectError::InvalidAccessToken)?,
 			user_agent,
 		};
 
@@ -495,14 +497,17 @@ impl ServerConnection {
 
 		let info = client.ark_info(network).await?;
 
-		let mailbox_client = mailbox::MailboxServiceClient::with_interceptor(transport, interceptor)
+		let mailbox_client = mailbox::MailboxServiceClient::with_interceptor(transport.clone(), interceptor.clone())
 			.max_decoding_message_size(64 * 1024 * 1024); // 64MB limit
+
+		let board_client = board::BoardServiceClient::with_interceptor(transport, interceptor);
 
 		let info = Arc::new(RwLock::new(ServerInfo::new(pver, info)));
 		Ok(ServerConnection {
 			info,
 			client,
 			mailbox_client,
+			board_client,
 		})
 	}
 

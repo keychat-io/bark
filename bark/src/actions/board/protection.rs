@@ -13,17 +13,20 @@ use server_rpc::client::ConnectError;
 use server_rpc::client::CreateEndpointError;
 use tonic::Code;
 
+use crate::actions::{WalletActionCheckpoint, WalletActionId};
+use crate::actions::board as v2;
 use crate::chain::ChainSource;
 use crate::daemon::tip_watcher::TipSource;
 use crate::exit::ExitStateKind;
-use crate::movement::MovementStatus;
+use crate::movement::{MovementId, MovementStatus, update::MovementUpdate};
+use crate::persist::models::StoredBoard;
 use crate::subsystem::{BoardMovement, Subsystem};
-use crate::vtxo::VtxoState;
+use crate::vtxo::{VtxoLockHolder, VtxoState};
 use crate::{Config, ServerIdentityMismatch, ServerMailboxIdentityMismatch, UnsafeArkInfo, Wallet, WalletVtxo};
 
 use super::{
-	Board, BoardRecovery, BoardRegistrationFailure, Progress, board_action_id, confirmations, record_board_exit,
-	record_registration, register_rpc,
+	BoardLegacy, BoardRecovery, BoardRegistrationFailure, Progress, board_action_id, confirmations,
+	register_rpc,
 };
 
 /// Leave time for persistence and the fresh economic/funding checks in the
@@ -65,8 +68,42 @@ pub struct BoardExitTerms {
 	pub required_confirmations: u32,
 }
 
+struct BoardCheckpoint {
+	action: WalletActionCheckpoint,
+	stored: Option<StoredBoard>,
+	movement_id: MovementId,
+	vtxo_id: ark::VtxoId,
+	amount: bitcoin::Amount,
+	required: u32,
+	confirming: bool,
+	recovery: BoardRecovery,
+	holder: VtxoLockHolder,
+}
+
+impl BoardCheckpoint {
+	async fn set_recovery(&mut self, wallet: &Wallet, recovery: BoardRecovery) -> anyhow::Result<()> {
+		match &mut self.action {
+			WalletActionCheckpoint::BoardLegacy(board) => board.recovery = recovery,
+			WalletActionCheckpoint::Board(board) => board.recovery = recovery,
+			_ => unreachable!("only board checkpoints are returned by protected_board"),
+		}
+		let id = self.action.id();
+		wallet.inner.db.upsert_wallet_action_checkpoint(&id, &self.action).await?;
+		self.recovery = recovery;
+		Ok(())
+	}
+
+	fn signed_funding(&self) -> anyhow::Result<Option<Transaction>> {
+		match &self.action {
+			WalletActionCheckpoint::BoardLegacy(board) => board.to_broadcast(),
+			WalletActionCheckpoint::Board(_) => v2::to_broadcast(self.stored.as_ref().context("missing stored board")?),
+			_ => unreachable!("only board checkpoints are returned by protected_board"),
+		}
+	}
+}
+
 struct ConfirmedBoard {
-	board: Board,
+	board: BoardCheckpoint,
 	vtxo: WalletVtxo,
 	proof: Vtxo<Full>,
 	confirmed_at: BlockRef,
@@ -127,16 +164,59 @@ fn registration_retry_deadline(
 }
 
 impl Wallet {
+	async fn protected_board(&self, id: &WalletActionId) -> anyhow::Result<Option<BoardCheckpoint>> {
+		let Some(action) = self.inner.db.get_wallet_action_checkpoint(id).await? else {
+			return Ok(None);
+		};
+		ensure!(action.id() == *id, "board checkpoint does not match the funding");
+		let board = match &action {
+			WalletActionCheckpoint::BoardLegacy(board) => {
+				let Some(required) = board.required_confirmations else { return Ok(None) };
+				BoardCheckpoint {
+					action: action.clone(),
+					stored: None,
+					movement_id: board.movement_id,
+					vtxo_id: board.vtxo_id,
+					amount: board.amount,
+					required,
+					confirming: matches!(board.progress, Progress::Confirming { .. }),
+					recovery: board.recovery,
+					holder: board.movement_id.into(),
+				}
+			}
+			WalletActionCheckpoint::Board(board) => {
+				let stored = self.inner.db.get_board(id).await?.context("board missing from board table")?;
+				let Some(required) = stored.required_confirmations else { return Ok(None) };
+				BoardCheckpoint {
+					action: action.clone(),
+					movement_id: stored.movement_id,
+					vtxo_id: board.vtxo_id,
+					amount: stored.vtxo_amount,
+					stored: Some(stored),
+					required,
+					confirming: matches!(board.progress, v2::Progress::Registering { .. }),
+					recovery: board.recovery,
+					holder: VtxoLockHolder::Action { id: id.clone() },
+				}
+			}
+			_ => return Ok(None),
+		};
+		Ok(Some(board))
+	}
+
 	/// Board VTXOs whose chosen exit still owns fee funding, including an
 	/// interrupted handoff which has a decision but no exit row yet.
 	pub async fn committed_board_exit_ids(&self) -> anyhow::Result<Vec<ark::VtxoId>> {
 		let mut ids = self
-			.boards_in_progress()
+			.legacy_boards_in_progress()
 			.await?
 			.into_iter()
 			.filter(|board| matches!(board.recovery, BoardRecovery::ExitSelected { .. }))
 			.map(|board| board.vtxo_id)
 			.collect::<Vec<_>>();
+		ids.extend(self.boards_in_progress().await?.into_iter()
+			.filter(|board| matches!(board.recovery, BoardRecovery::ExitSelected { .. }))
+			.map(|board| board.vtxo_id));
 		let finished = self
 			.inner
 			.db
@@ -154,23 +234,21 @@ impl Wallet {
 	/// Legacy boards without trustworthy opening terms have no exit terms.
 	pub async fn board_exit_terms(&self, funding: OutPoint) -> anyhow::Result<Option<BoardExitTerms>> {
 		let id = board_action_id(funding);
-		let Some(board) = self.load_board_checkpoint(&id).await? else {
-			return Ok(None);
+		let Some(board) = self.protected_board(&id).await? else { return Ok(None) };
+		let vtxo = match &board.action {
+			WalletActionCheckpoint::BoardLegacy(BoardLegacy { progress: Progress::Broadcasting { signed_vtxo }, .. }) => signed_vtxo.to_bare(),
+			WalletActionCheckpoint::Board(_) if !board.confirming => {
+				let stored = board.stored.as_ref().context("missing stored board")?;
+				stored.params().check()?.build_vtxo(stored.exit_sig)?.to_bare()
+			}
+			_ => self.get_vtxo_by_id(board.vtxo_id).await?.vtxo,
 		};
-		let Some(required) = board.required_confirmations else {
-			return Ok(None);
-		};
-		let vtxo = match board.progress {
-			Progress::Broadcasting { ref signed_vtxo } => signed_vtxo.to_bare(),
-			Progress::Confirming { .. } => self.get_vtxo_by_id(board.vtxo_id).await?.vtxo,
-		};
-		ensure!(
-			board.funding_txid()? == funding.txid && vtxo.chain_anchor() == funding && vtxo.id() == board.vtxo_id,
-			"board threshold does not match the original funding and VTXO"
-		);
+		ensure!(vtxo.chain_anchor() == funding && vtxo.id() == board.vtxo_id,
+			"board threshold does not match the original funding and VTXO");
+
 		Ok(Some(BoardExitTerms {
 			threshold_height: exit_threshold(self.config(), &vtxo),
-			required_confirmations: required.max(1),
+			required_confirmations: board.required.max(1),
 		}))
 	}
 
@@ -185,7 +263,7 @@ impl Wallet {
 	) -> anyhow::Result<BoardExitAssessment> {
 		use BoardExitAssessment::*;
 		let id = board_action_id(funding);
-		let Some(_guard) = self.inner.lock_manager.try_lock(&id).await else {
+		let Some(_guard) = self.inner.lock_manager.try_lock(&id).await? else {
 			return Ok(Waiting);
 		};
 		let local_evidence = self.confirmed_board_for_exit(funding, tx, user_key_index);
@@ -212,16 +290,37 @@ impl Wallet {
 			.context("board registration attempt overflow")?;
 		// Invalidate any earlier receipt even when this pass is interrupted or
 		// hits a local error before the server responds.
-		confirmed.board.recovery = BoardRecovery::Registering { attempt };
-		self.store_board_checkpoint(&confirmed.board).await?;
+		confirmed.board.set_recovery(self, BoardRecovery::Registering { attempt }).await?;
 
-		let Some(failure) = self.retry_confirmed_board_registration(&confirmed.proof).await? else {
-			record_registration(self, confirmed.board).await?;
+		let failure = match &confirmed.board.stored {
+			Some(stored) => match bark_runtime::timeout(REGISTRATION_TIMEOUT, v2::register(self, stored)).await {
+				Err(_) => Some(BoardRegistrationFailure::ServerUnavailable),
+				Ok(Ok(response)) if response.trusted => None,
+				Ok(Ok(_)) => Some(BoardRegistrationFailure::RegistrationUnconfirmed),
+				Ok(Err(error)) if connection_unavailable(&error) => Some(BoardRegistrationFailure::ServerUnavailable),
+				Ok(Err(error)) => Some(error.downcast_ref::<tonic::Status>()
+					.map(|status| registration_failure(status.code()))
+					.unwrap_or(BoardRegistrationFailure::RegistrationUnconfirmed)),
+			},
+			None => self.retry_confirmed_board_registration(&confirmed.proof).await?,
+		};
+		let Some(failure) = failure else {
+			confirmed.board.set_recovery(self, BoardRecovery::Registered).await?;
+			match (&confirmed.board.action, &confirmed.board.stored) {
+				(WalletActionCheckpoint::BoardLegacy(board), None) => {
+					super::finish_registration(self, board).await?;
+				}
+				(WalletActionCheckpoint::Board(board), Some(stored)) => {
+					v2::finish_registration(self, board, stored).await.map_err(|error| match error {
+						crate::actions::AdvanceError::Abort(error) | crate::actions::AdvanceError::Retry(error) => error,
+					})?;
+				}
+				_ => unreachable!("only board checkpoints are returned by protected_board"),
+			}
 			self.stop_wallet_action(&id).await?;
 			return Ok(Waiting);
 		};
-		confirmed.board.recovery = BoardRecovery::RegistrationFailed { attempt, failure };
-		self.store_board_checkpoint(&confirmed.board).await?;
+		confirmed.board.set_recovery(self, BoardRecovery::RegistrationFailed { attempt, failure }).await?;
 		if !self.board_exit_path_available(&confirmed).await? {
 			return Ok(PathUnavailable);
 		}
@@ -244,7 +343,7 @@ impl Wallet {
 		user_key_index: u32,
 	) -> anyhow::Result<bool> {
 		let id = board_action_id(candidate.funding);
-		let Some(_guard) = self.inner.lock_manager.try_lock(&id).await else {
+		let Some(_guard) = self.inner.lock_manager.try_lock(&id).await? else {
 			return Ok(false);
 		};
 		let Some(mut confirmed) = self
@@ -268,14 +367,16 @@ impl Wallet {
 			}
 			// This write freezes cooperative registration before checked exit
 			// handoff. A crash before handoff retries this decision from disk.
-			confirmed.board.recovery = BoardRecovery::ExitSelected { failure };
-			self.store_board_checkpoint(&confirmed.board).await?;
+			confirmed.board.set_recovery(self, BoardRecovery::ExitSelected { failure }).await?;
 		}
 		self.exit_mgr().start_exit_for_reviewed_vtxos(&[confirmed.vtxo]).await?;
-		if let Err(error) = record_board_exit(self, &confirmed.board).await {
+		if let Err(error) = self.inner.movements.update_movement(
+			confirmed.board.movement_id,
+			MovementUpdate::new().exited_vtxo(confirmed.board.vtxo_id),
+		).await {
 			log::warn!(
 				"Board {} exit committed before its movement could be updated: {error:#}",
-				confirmed.board.id
+				confirmed.board.action.id()
 			);
 		}
 		Ok(true)
@@ -290,23 +391,20 @@ impl Wallet {
 		user_key_index: u32,
 	) -> anyhow::Result<Option<ConfirmedBoard>> {
 		let id = board_action_id(funding);
-		let Some(board) = self.load_board_checkpoint(&id).await? else {
+		let Some(board) = self.protected_board(&id).await? else {
 			return Ok(None);
 		};
-		let Some(required) = board.required_confirmations else {
-			return Ok(None);
-		};
-		if !matches!(board.progress, Progress::Confirming { .. }) || board.recovery == BoardRecovery::Registered {
+		if !board.confirming || board.recovery == BoardRecovery::Registered {
 			return Ok(None);
 		}
 		ensure!(
-			board.to_broadcast()?.as_ref() == Some(tx),
+			board.signed_funding()?.as_ref() == Some(tx),
 			"board checkpoint does not match its original signed funding"
 		);
 		let vtxo = self.get_vtxo_by_id(board.vtxo_id).await?;
 		if vtxo.state
 			!= (VtxoState::Locked {
-				holder: Some(board.movement_id.into()),
+				holder: Some(board.holder.clone()),
 			}) || self.inner.db.get_exit_vtxo_entry(&board.vtxo_id).await?.is_some()
 		{
 			return Ok(None);
@@ -321,7 +419,7 @@ impl Wallet {
 		{
 			return Ok(None);
 		}
-		let Some(confirmed_at) = canonical_confirmation(chain.as_ref(), tip, funding.txid, required).await? else {
+		let Some(confirmed_at) = canonical_confirmation(chain.as_ref(), tip, funding.txid, board.required).await? else {
 			return Ok(None);
 		};
 
@@ -388,15 +486,13 @@ impl Wallet {
 			return Ok(true);
 		}
 		let funding = self.get_vtxo_by_id(vtxo_id).await?.chain_anchor();
-		let Some(board) = self.load_board_checkpoint(&board_action_id(funding)).await? else {
+		let Some(board) = self.protected_board(&board_action_id(funding)).await? else {
 			return Ok(true);
 		};
 		if board.vtxo_id != vtxo_id || !matches!(board.recovery, BoardRecovery::ExitSelected { .. }) {
 			return Ok(true);
 		}
-		let required = board
-			.required_confirmations
-			.context("selected board lacks opening confirmations")?;
+		let required = board.required;
 		let chain = self.chain();
 		match chain.tx_status(exit_txid).await? {
 			TxStatus::Mempool | TxStatus::Confirmed(_) => return Ok(true),
@@ -414,7 +510,8 @@ impl Wallet {
 		proof: &Vtxo<Full>,
 	) -> anyhow::Result<Option<BoardRegistrationFailure>> {
 		use BoardRegistrationFailure::{RegistrationUnconfirmed, ServerUnavailable};
-		let mut server = match self.inner.server.get() {
+		let cell = self.server_cell();
+		let mut server = match cell.get() {
 			Some(server) => server.clone(),
 			None => {
 				let network = self.properties().await?.network;
@@ -438,8 +535,8 @@ impl Wallet {
 			}
 			return Err(error);
 		}
-		if self.inner.server.get().is_none() {
-			let _ = self.inner.server.set(server.clone());
+		if cell.get().is_none() {
+			let _ = cell.set(server.clone());
 		}
 		match bark_runtime::timeout(REGISTRATION_TIMEOUT, register_rpc(&mut server, proof)).await {
 			Err(_) => Ok(Some(ServerUnavailable)),

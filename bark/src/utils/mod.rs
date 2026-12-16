@@ -11,7 +11,7 @@ use server_rpc::StatusExt;
 /// Base delay for the first reconnect of a dropped subscription stream.
 const RECONNECT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// Cap on the reconnect delay so we keep probing a long-down server.
-const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub(crate) const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// Exponential backoff for reconnecting a dropped server subscription stream.
 ///
@@ -88,7 +88,7 @@ pub(crate) fn is_h2_stream_error(e: &anyhow::Error) -> bool {
 /// `ark.signet.2nd.dev`. A scheme-less URL is treated as relative and breaks
 /// the HTTP/gRPC clients downstream, so we prepend `https://` when no scheme
 /// is present.
-pub(crate) fn url_with_default_https_scheme(url: &str) -> String {
+pub fn url_with_default_https_scheme(url: &str) -> String {
 	let trimmed = url.trim();
 	if trimmed.contains("://") {
 		trimmed.to_owned()
@@ -122,12 +122,19 @@ where
 /// the error chain untouched rather than being stringified by the round state
 /// machine.
 pub(crate) fn rejected_vtxos_from_error(err: &anyhow::Error) -> Vec<VtxoId> {
-	for cause in err.chain() {
-		if let Some(status) = cause.downcast_ref::<tonic::Status>() {
-			return status.rejected_vtxos();
-		}
-	}
-	Vec::new()
+	status_in_chain(err).map(|s| s.rejected_vtxos()).unwrap_or_default()
+}
+
+/// Extract the in-flight input VTXO ids that made the server refuse a
+/// delegated submission, from the [server_rpc::IN_FLIGHT_INPUTS_METADATA_KEY]
+/// metadata of a [tonic::Status] in the error chain.
+pub(crate) fn in_flight_vtxos_from_error(err: &anyhow::Error) -> Vec<VtxoId> {
+	status_in_chain(err).map(|s| s.in_flight_vtxos()).unwrap_or_default()
+}
+
+/// The first [tonic::Status] in the error chain.
+fn status_in_chain(err: &anyhow::Error) -> Option<&tonic::Status> {
+	err.chain().find_map(|cause| cause.downcast_ref::<tonic::Status>())
 }
 
 #[cfg(test)]

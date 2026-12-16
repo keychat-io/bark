@@ -11,7 +11,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "0.9.0"
+    "version": "0.9.1"
   },
   "paths": {
     "/api/v1/bitcoin/tip": {
@@ -32,6 +32,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -64,6 +67,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -107,6 +113,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -141,6 +150,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error"
@@ -187,6 +199,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "The VTXO has no exit",
@@ -250,6 +265,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -301,6 +319,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -384,6 +405,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -436,6 +460,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -477,6 +504,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -531,6 +561,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -562,6 +595,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -615,6 +651,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "One the VTXOs wasn't found",
             "content": {
@@ -649,6 +688,9 @@
         "responses": {
           "308": {
             "description": "Permanent redirect to `/exits/status/all`"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "deprecated": true
@@ -695,6 +737,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -751,6 +796,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -805,6 +853,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -866,6 +917,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "VTXO wasn't found",
@@ -938,6 +992,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "VTXO wasn't found",
             "content": {
@@ -1004,6 +1061,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1058,6 +1118,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1114,6 +1177,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1165,6 +1231,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "One of the VTXOs wasn't found",
@@ -1229,6 +1298,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1260,6 +1332,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1324,6 +1399,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1390,6 +1468,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1437,6 +1518,9 @@
           "200": {
             "description": "Metadata updated"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1470,7 +1554,7 @@
         },
         "responses": {
           "200": {
-            "description": "Returns success message, optionally with preimage if payment was immediately settled",
+            "description": "Returns a success message and the payment hash",
             "content": {
               "application/json": {
                 "schema": {
@@ -1488,6 +1572,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1523,6 +1610,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1565,6 +1655,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1617,6 +1710,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1671,6 +1767,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "Not found",
             "content": {
@@ -1724,6 +1823,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "Not found",
@@ -1788,6 +1890,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1839,6 +1944,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -1892,6 +2000,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1911,13 +2022,13 @@
           "notifications"
         ],
         "summary": "Long-poll for wallet notifications",
-        "description": "Long-polls for wallet notifications. Returns all notifications received since the given timestamp. If no timestamp is provided, returns all notifications in the buffer. Returned notifications are sorted by timestamp in ascending order.",
+        "description": "Long-polls for wallet notifications. Returns all notifications received since the given timestamp, or since the request arrived if no timestamp is provided. Returned notifications are sorted by timestamp in ascending order.",
         "operationId": "wait_notification",
         "parameters": [
           {
             "name": "since",
             "in": "query",
-            "description": "The timestamp to start waiting for notifications from. If not provided, returns all notifications in the buffer.",
+            "description": "The timestamp to start waiting for notifications from. Defaults to now.",
             "required": false,
             "schema": {
               "type": "string",
@@ -1946,6 +2057,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1965,7 +2079,7 @@
           "notifications"
         ],
         "summary": "Create a websocket ticket",
-        "description": "Creates a single-use ticket that authenticates a websocket connection at `ws://<host>/api/v1/notifications/ws?ticket=<ticket>`. The ticket must be used within 10 minutes of creation; the resulting websocket connection is long-lived. The handshake answers 401 for an unknown, already used or expired ticket, and 422 when no wallet is loaded. The ticket is consumed in all of these cases.",
+        "description": "Creates a single-use ticket that authenticates a websocket connection at `ws://<host>/api/v1/notifications/ws?ticket=<ticket>`. The ticket must be used within 10 minutes of creation; the resulting websocket connection is long-lived. The handshake answers 401 for a missing, unknown, already used or expired ticket, and 422 when no wallet is loaded. A ticket that was sent is consumed in all of these cases.",
         "operationId": "websocket_ticket",
         "responses": {
           "200": {
@@ -1979,14 +2093,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -2009,6 +2116,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "NWC is off on this daemon",
@@ -2070,6 +2180,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "NWC is off on this daemon",
             "content": {
@@ -2119,6 +2232,9 @@
           "200": {
             "description": "The connection was revoked"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "No such connection, or NWC is off on this daemon",
             "content": {
@@ -2160,6 +2276,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "NWC is off on this daemon",
@@ -2221,6 +2340,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "NWC is off on this daemon",
             "content": {
@@ -2274,6 +2396,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "No such relay, or NWC is off on this daemon",
             "content": {
@@ -2303,7 +2428,7 @@
           "onchain"
         ],
         "summary": "Generate on-chain address",
-        "description": "Generates a new on-chain receiving address. Each call returns the next unused address from the wallet's HD keychain.",
+        "description": "Generates a new on-chain receiving address. Each call reveals a new address from the wallet's HD keychain, also when earlier addresses are unused.",
         "operationId": "onchain_address",
         "responses": {
           "200": {
@@ -2315,6 +2440,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -2347,6 +2475,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -2389,6 +2520,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -2442,6 +2576,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -2494,6 +2631,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -2518,6 +2658,9 @@
         "responses": {
           "200": {
             "description": "Synced on-chain wallet"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -2553,6 +2696,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -2578,6 +2724,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -2598,6 +2747,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -2649,6 +2801,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -2694,6 +2849,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -2713,7 +2871,7 @@
           "wallet"
         ],
         "summary": "Generate Ark address",
-        "description": "Generates a new Ark receiving address. Each call returns the next unused address from the wallet's HD keychain.",
+        "description": "Generates a new Ark receiving address. Each call derives a new address from the wallet's HD keychain, also when earlier addresses are unused.",
         "operationId": "address",
         "responses": {
           "200": {
@@ -2725,6 +2883,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -2757,6 +2918,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "Wallet not connected to an Ark server",
@@ -2799,6 +2963,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -2863,6 +3030,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -2895,6 +3065,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -2914,7 +3087,7 @@
           "wallet"
         ],
         "summary": "Create a wallet",
-        "description": "Creates a new wallet with the specified Ark server and chain source configuration. Fails if a wallet already exists. Returns the wallet fingerprint on success.",
+        "description": "Creates a new wallet on the specified network. The Ark server and the chain source are optional when the network has a default: barkd has a default Ark server for mainnet and signet, and a default chain source for mainnet, signet and mutinynet. If the request has no `mnemonic`, barkd generates a 12-word seed phrase. barkd writes the seed phrase to the `mnemonic` file in the datadir. The response contains only the wallet fingerprint, not the seed phrase. `POST /api/v1/wallet` is an alias of this endpoint.",
         "operationId": "create_wallet",
         "requestBody": {
           "content": {
@@ -2936,6 +3109,19 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "A wallet already exists, or the seed phrase is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -2968,6 +3154,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -3003,6 +3192,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -3060,6 +3252,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "422": {
             "description": "The VTXO is neither spendable nor spent, so it cannot be imported yet",
             "content": {
@@ -3101,6 +3296,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "Mnemonic retrieval is disabled",
@@ -3147,6 +3345,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -3179,6 +3380,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "Wallet not connected to an Ark server",
@@ -3232,6 +3436,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -3284,6 +3491,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "One the VTXOs wasn't found",
             "content": {
@@ -3300,13 +3510,68 @@
         }
       }
     },
+    "/api/v1/wallet/parse-destination": {
+      "post": {
+        "tags": [
+          "wallet"
+        ],
+        "summary": "Parse a payment destination",
+        "description": "Parses a destination the same way the `send` endpoint does, without paying it, and lists every payment method it offers. Accepts an Ark address, BOLT11 invoice, BOLT12 offer, Lightning address, LNURL, bitcoin address, or BIP 321 URI. A BIP 321 URI can offer several methods, grouped by type rather than in URI order; the other formats offer one. Each option lists the problems that make it unusable, each with a `code` such as `network_mismatch`, and tells whether `send` needs an `amount_sat` or accepts a comment for it. Pass an option's `kind` as `method` to `send` to pay with that kind of option; when the destination offers several usable options of the same kind, `send` pays the first one. An option without a `kind` can't be paid with `send`. The option marked `is_default` is the one `send` picks without a `method`.",
+        "operationId": "parse_destination",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ParseDestinationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Returns the payment methods the destination offers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParseDestinationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The destination is not a valid payment string",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/wallet/refresh/all": {
       "post": {
         "tags": [
           "wallet"
         ],
         "summary": "Refresh all VTXOs",
-        "description": "Registers all spendable VTXOs for refresh in the next Ark round. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
+        "description": "Registers the spendable VTXOs for refresh in the next Ark round, as many as one round participation holds, soonest expiry first: the server limits its number of inputs and the amount of its output, and the rest stays scheduled for a delegated refresh. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
         "operationId": "refresh_all",
         "responses": {
           "200": {
@@ -3318,6 +3583,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -3338,7 +3606,7 @@
           "wallet"
         ],
         "summary": "Refresh received VTXOs",
-        "description": "Registers all out-of-round VTXOs held by the wallet for refresh in the next Ark round. Refreshing replaces out-of-round VTXOs under arkoor trust assumptions with trustless, in-round VTXOs. Out-of-round VTXOs whose entire transaction chain originates from your own in-round VTXOs are excluded. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
+        "description": "Registers the out-of-round VTXOs held by the wallet for refresh in the next Ark round, as many as one round participation holds, soonest expiry first. Refreshing replaces out-of-round VTXOs under arkoor trust assumptions with trustless, in-round VTXOs. Out-of-round VTXOs whose entire transaction chain originates from your own in-round VTXOs are excluded. Every VTXO that is due for a refresh comes along: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit, as far as the participation has room. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
         "operationId": "refresh_counterparty",
         "responses": {
           "200": {
@@ -3350,6 +3618,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "There is no VTXO to refresh",
@@ -3380,7 +3651,7 @@
           "wallet"
         ],
         "summary": "Refresh VTXOs in delegated mode",
-        "description": "Registers the specified VTXOs for refresh as a delegated participation: the wallet hands the server a signed participation and the server carries it through the round, so the wallet doesn't need to follow the round interactively. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry.\n\nSet `height` to schedule the refresh for a future block height: the refresh fee is priced at that height and the server includes the participation in the first round once the chain tip reaches it. When `height` is omitted, the participation is eligible for the next round. Use the `rounds` endpoint to track progress.",
+        "description": "Registers the specified VTXOs for refresh as a delegated participation: the wallet hands the server a signed participation and the server carries it through the round, so the wallet doesn't need to follow the round interactively. The input VTXOs are only locked once the server has issued the round, and are forfeited once it completes, yielding new VTXOs with a fresh expiry.\n\nWhen `height` is omitted, the participation is eligible for the next round, and every VTXO that is due for a refresh comes along: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit. Set `height` to schedule the refresh for a future block height instead: the refresh fee is priced at that height and the server includes the participation in the first round once the chain tip reaches it. The wallet keeps a delegated refresh scheduled for every VTXO it holds anyway, so a VTXO already scheduled for an earlier height keeps that schedule, and the returned participation is the one holding the first specified VTXO. Use the `rounds` endpoint to track progress.",
         "operationId": "refresh_delegated",
         "requestBody": {
           "content": {
@@ -3413,6 +3684,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "One the VTXOs wasn't found",
             "content": {
@@ -3442,7 +3716,7 @@
           "wallet"
         ],
         "summary": "Refresh specific VTXOs",
-        "description": "Registers the specified VTXOs for refresh in the next Ark round. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
+        "description": "Registers the specified VTXOs for refresh in the next Ark round, along with every VTXO that is due for a refresh: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit, as far as one round participation holds them next to the specified ones. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
         "operationId": "refresh_vtxos",
         "requestBody": {
           "content": {
@@ -3474,6 +3748,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "One the VTXOs wasn't found",
@@ -3519,6 +3796,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -3572,6 +3852,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -3614,6 +3897,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -3638,6 +3924,9 @@
         "responses": {
           "200": {
             "description": "Wallet was successfully synced"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -3660,6 +3949,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -3706,6 +3998,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
             "description": "Internal server error",
@@ -3759,6 +4054,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "VTXO not found",
@@ -3822,6 +4120,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "VTXO not found",
@@ -3935,9 +4236,35 @@
             "type": "string",
             "description": "The pubkey used for blinding unified mailbox IDs"
           },
+          "max_board_amount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The largest board vtxo amount the server cosigns, if the server sets a\nlimit. Zero means boards are disabled.",
+            "minimum": 0
+          },
           "max_offboard_inputs": {
             "type": "integer",
             "description": "The maximum number of inputs for an offboard",
+            "minimum": 0
+          },
+          "max_round_amount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most the outputs of one round participation may add up to, if the\nserver sets a limit. Zero means round participation is disabled.",
+            "minimum": 0
+          },
+          "max_round_participation_inputs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The maximum number of input VTXOs of one round participation, if the\nserver advertises it.",
             "minimum": 0
           },
           "max_round_participation_outputs": {
@@ -4084,7 +4411,7 @@
           "pending_in_round_sat": {
             "type": "integer",
             "format": "int64",
-            "description": "Sats locked in VTXOs forfeited for a round that has not yet\ncompleted.",
+            "description": "Sats locked in VTXOs used as inputs to a round that has not yet\ncompleted.",
             "minimum": 0
           },
           "pending_lightning_send_sat": {
@@ -4096,7 +4423,7 @@
           "pending_offboard_sat": {
             "type": "integer",
             "format": "int64",
-            "description": "Sats locked in an offboard whose transaction has not been broadcast\nyet, including any change that comes back. Once the transaction is on\nthe network the sats belong to the on-chain wallet.",
+            "description": "Sats locked in an offboard whose transaction has not been broadcast\nyet, including any change that comes back. Once the transaction is on\nthe network the sats are no longer counted here: they belong to the\ndestination address, which can be in the wallet's own on-chain wallet.",
             "minimum": 0
           },
           "spendable_sat": {
@@ -4411,14 +4738,6 @@
               "null"
             ],
             "description": "The Ark server to use for the wallet.\nOptional when a config.toml already exists in the datadir or when\nthe network has a default Ark server (mainnet and signet)."
-          },
-          "ark_server_access_token": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "An access token for a private Ark server.\n\n**Deprecated**: access tokens are no longer enforced by the server;\nthis field will be removed in a future release.",
-            "deprecated": true
           },
           "birthday_height": {
             "type": [
@@ -7308,6 +7627,57 @@
           }
         }
       },
+      "ParseDestinationRequest": {
+        "type": "object",
+        "required": [
+          "destination"
+        ],
+        "properties": {
+          "destination": {
+            "type": "string",
+            "description": "The destination to parse, in any format accepted by the `send`\nendpoint: an Ark address, a BOLT11 invoice, a BOLT12 offer, a lightning\naddress, LNURL, a bitcoin address or a BIP 321 URI"
+          }
+        }
+      },
+      "ParseDestinationResponse": {
+        "type": "object",
+        "description": "A parsed payment destination with every payment method it offers.",
+        "required": [
+          "options"
+        ],
+        "properties": {
+          "amount_sat": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The amount the destination asks for (in satoshis), if it carries one",
+            "minimum": 0
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The label of a BIP 321 URI"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The message of a BIP 321 URI, or the description of an invoice or\noffer"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentOption"
+            },
+            "description": "The payment methods the destination offers. Options are grouped by\ntype, not listed in the order they appear in a BIP 321 URI."
+          }
+        }
+      },
       "PaymentMethod": {
         "type": "object",
         "title": "PaymentMethod",
@@ -7344,6 +7714,82 @@
           "ark",
           "lightning",
           "onchain"
+        ]
+      },
+      "PaymentOption": {
+        "type": "object",
+        "description": "A single payment method offered by a destination.",
+        "required": [
+          "method",
+          "is_default",
+          "requires_amount",
+          "supports_comment",
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentOptionError"
+            },
+            "description": "Problems that make this option unusable, such as a network mismatch.\nThe option can only be paid when this list is empty."
+          },
+          "is_default": {
+            "type": "boolean",
+            "description": "Whether the `send` endpoint picks this option when no `method` is given"
+          },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentMethodKind",
+                "description": "The kind of the payment method. Pass it as `method` to the `send`\nendpoint to pay with this kind of option; `send` pays the first usable\noption of that kind. Empty for a method `send` can't pay, such as an\nArkade address. Such an option always has errors."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "method": {
+            "$ref": "#/components/schemas/PaymentMethod",
+            "description": "The payment method"
+          },
+          "requires_amount": {
+            "type": "boolean",
+            "description": "Whether paying with this option needs an `amount_sat` because neither\nthe destination nor the payment method carries an amount"
+          },
+          "supports_comment": {
+            "type": "boolean",
+            "description": "Whether this option supports a comment"
+          }
+        }
+      },
+      "PaymentOptionError": {
+        "type": "object",
+        "description": "A problem that makes a payment option unusable.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/PaymentOptionErrorCode",
+            "description": "The kind of problem"
+          },
+          "message": {
+            "type": "string",
+            "description": "A description of the problem"
+          }
+        }
+      },
+      "PaymentOptionErrorCode": {
+        "type": "string",
+        "description": "The kind of problem that makes a payment option unusable.",
+        "enum": [
+          "network_mismatch",
+          "invalid_ark_address",
+          "amount_mismatch",
+          "invalid_amount",
+          "unsupported"
         ]
       },
       "PendingBoardInfo": {
@@ -8045,6 +8491,17 @@
           }
         }
       },
+      "UnauthorizedError": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "UnprocessableEntityError": {
         "type": "object",
         "required": [
@@ -8124,7 +8581,6 @@
           "id",
           "amount_sat",
           "policy_type",
-          "user_pubkey",
           "server_pubkey",
           "expiry_height",
           "exit_delta",
@@ -8175,8 +8631,11 @@
             "description": "The Ark server's public key used to co-sign transactions\ninvolving this VTXO."
           },
           "user_pubkey": {
-            "type": "string",
-            "description": "The owner's public key. Only the holder of the corresponding\nprivate key can spend this VTXO."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner's public key. Only the holder of the corresponding\nprivate key can spend this VTXO.\n\nAbsent for VTXOs whose policy has no single user key."
           }
         }
       },
@@ -8184,8 +8643,7 @@
         "type": "object",
         "required": [
           "amount_sat",
-          "policy_type",
-          "user_pubkey"
+          "policy_type"
         ],
         "properties": {
           "amount_sat": {
@@ -8197,7 +8655,11 @@
             "type": "string"
           },
           "user_pubkey": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent for VTXOs whose policy has no single user key."
           }
         }
       },
@@ -8484,6 +8946,18 @@
           }
         ],
         "description": "A VTXO together with its current wallet state."
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Missing or invalid auth token",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnauthorizedError"
+            }
+          }
+        }
       }
     },
     "securitySchemes": {

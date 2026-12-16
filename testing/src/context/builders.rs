@@ -47,7 +47,7 @@ impl<'a> CaptaindBuilder<'a> {
 			lightningd: None,
 			mod_cfg: None,
 			no_vtxo_pool: false,
-			watchmand: false,
+			watchmand: true,
 			mod_watchmand_cfg: None,
 			exec: None,
 		}
@@ -90,11 +90,15 @@ impl<'a> CaptaindBuilder<'a> {
 	}
 
 	/// Also start a watchmand process next to this captaind, like in
-	/// production. Off by default: only tests that exercise watchman
-	/// duties (sweeping, exit reaction, on-chain preimage extraction)
-	/// need one.
+	/// production. On by default: watchmand creates board vtxos.
 	pub fn watchmand(mut self) -> Self {
 		self.watchmand = true;
+		self
+	}
+
+	/// Start this captaind without a watchmand.
+	pub fn no_watchmand(mut self) -> Self {
+		self.watchmand = false;
 		self
 	}
 
@@ -313,8 +317,7 @@ impl<'a> BarkdBuilder<'a> {
 			mod_cfg(&mut cfg);
 		}
 		std::fs::create_dir_all(&datadir).unwrap();
-		let config_toml = toml::to_string(&cfg).unwrap();
-		std::fs::write(datadir.join("config.toml"), config_toml).unwrap();
+		std::fs::write(datadir.join("config.toml"), crate::bark::config_toml(&cfg)).unwrap();
 
 		let daemon = Barkd::new(
 			&self.name, datadir, self.srv.ark_url(), chain_source, bitcoind,
@@ -525,6 +528,7 @@ pub struct BarkSdkBuilder<'a> {
 	srv: &'a dyn super::ToArkUrl,
 	fund_amount: Option<Amount>,
 	board_amounts: Vec<Amount>,
+	legacy_boards: bool,
 	mod_cfg: Option<Box<dyn FnOnce(&mut bark::Config)>>,
 	mnemonic: Option<bip39::Mnemonic>,
 }
@@ -541,6 +545,7 @@ impl<'a> BarkSdkBuilder<'a> {
 			srv,
 			fund_amount: None,
 			board_amounts: Vec::new(),
+			legacy_boards: false,
 			mod_cfg: None,
 			mnemonic: None,
 		}
@@ -578,6 +583,13 @@ impl<'a> BarkSdkBuilder<'a> {
 		self
 	}
 
+	/// Board the [Self::boarded] amounts through the legacy board endpoints,
+	/// like a bark from before the board service.
+	pub fn legacy_boards(mut self) -> Self {
+		self.legacy_boards = true;
+		self
+	}
+
 	pub async fn create(self) -> bark::Wallet {
 		self.try_create().await.unwrap()
 	}
@@ -608,7 +620,7 @@ impl<'a> BarkSdkBuilder<'a> {
 			.context("writing mnemonic file")?;
 		fs::write(
 			datadir.join("config.toml"),
-			toml::to_string_pretty(&cfg).unwrap(),
+			crate::bark::config_toml(&cfg),
 		).await.context("writing config.toml")?;
 
 		let db: Arc<dyn BarkPersister> = Arc::new(
@@ -643,7 +655,27 @@ impl<'a> BarkSdkBuilder<'a> {
 			onchain.sync(wallet.chain()).await.context("onchain sync after funding")?;
 		}
 
-		if !self.board_amounts.is_empty() {
+		if self.legacy_boards && !self.board_amounts.is_empty() {
+			let ark_info = wallet.ark_info().await?.context("no ark info")?;
+			for amount in &self.board_amounts {
+				let (keypair, _) = wallet.derive_store_next_keypair().await?;
+				let expiry_height = wallet.chain().tip().await? + ark_info.vtxo_lifetime;
+				#[allow(deprecated)]
+				let funding = wallet.legacy_board_funding_address(keypair.public_key(), expiry_height)
+					.await?;
+				let psbt = {
+					let mut onchain = onchain.write().await;
+					let fee_rate = wallet.chain().fee_rates().await.regular;
+					let psbt = onchain.prepare_tx(&[(funding.address().clone(), *amount)], fee_rate)
+						.await?;
+					onchain.finish_psbt(psbt).await?
+				};
+				let board = wallet.board_psbt(psbt, &funding).await.context("legacy board")?;
+				self.ctx.await_transaction(board.funding_tx.compute_txid()).await;
+			}
+			self.ctx.generate_blocks(BOARD_CONFIRMATIONS).await;
+			wallet.sync_pending_boards().await?;
+		} else if !self.board_amounts.is_empty() {
 			self.ctx.try_board(&wallet, &self.board_amounts).await?;
 		}
 

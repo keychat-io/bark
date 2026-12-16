@@ -66,6 +66,12 @@ pub mod protos {
 	pub mod mailbox_server {
 		tonic::include_proto!("mailbox_server");
 	}
+	pub mod internal_server {
+		tonic::include_proto!("internal_server");
+	}
+	pub mod board_server {
+		tonic::include_proto!("board_server");
+	}
 }
 
 pub use client::ServerConnection;
@@ -74,7 +80,6 @@ pub use crate::protos::bark_server::ark_service_client::ArkServiceClient;
 pub mod admin {
 	pub use crate::protos::bark_server::wallet_admin_service_client::WalletAdminServiceClient;
 	pub use crate::protos::bark_server::round_admin_service_client::RoundAdminServiceClient;
-	pub use crate::protos::bark_server::lightning_admin_service_client::LightningAdminServiceClient;
 	pub use crate::protos::bark_server::watchman_admin_service_client::WatchmanAdminServiceClient;
 	pub use crate::protos::bark_server::ban_admin_service_client::BanAdminServiceClient;
 	pub use crate::protos::bark_server::blocklist_admin_service_client::BlocklistAdminServiceClient;
@@ -91,17 +96,26 @@ pub mod server {
 	pub use crate::protos::bark_server::ark_service_server::{ArkService, ArkServiceServer};
 	pub use crate::protos::bark_server::wallet_admin_service_server::{WalletAdminService, WalletAdminServiceServer};
 	pub use crate::protos::bark_server::round_admin_service_server::{RoundAdminService, RoundAdminServiceServer};
-	pub use crate::protos::bark_server::lightning_admin_service_server::{LightningAdminService, LightningAdminServiceServer};
 	pub use crate::protos::bark_server::watchman_admin_service_server::{WatchmanAdminService, WatchmanAdminServiceServer};
 	pub use crate::protos::bark_server::ban_admin_service_server::{BanAdminService, BanAdminServiceServer};
 	pub use crate::protos::bark_server::blocklist_admin_service_server::{BlocklistAdminService, BlocklistAdminServiceServer};
 	pub use crate::protos::bark_server::nursery_admin_service_server::{NurseryAdminService, NurseryAdminServiceServer};
 	pub use crate::protos::intman::integration_service_server::{IntegrationService, IntegrationServiceServer};
 	pub use crate::protos::mailbox_server::mailbox_service_server::{MailboxService, MailboxServiceServer};
+	pub use crate::protos::board_server::board_service_server::{BoardService, BoardServiceServer};
+	pub use crate::protos::internal_server::internal_service_server::{InternalService, InternalServiceServer};
 }
 
 pub mod mailbox {
 	pub use crate::protos::mailbox_server::mailbox_service_client::MailboxServiceClient;
+}
+
+pub mod internal {
+	pub use crate::protos::internal_server::internal_service_client::InternalServiceClient;
+}
+
+pub mod board {
+	pub use crate::protos::board_server::board_service_client::BoardServiceClient;
 }
 
 
@@ -121,7 +135,7 @@ pub const MIN_PROTOCOL_VERSION: u64 = pver::PROTOCOL_VERSION_PPM_FEE_TOTAL;
 /// The maximum protocol version supported by the client.
 ///
 /// For info on protocol versions, see [server_rpc](crate) module documentation.
-pub const MAX_PROTOCOL_VERSION: u64 = pver::PROTOCOL_VERSION_HASHLOCK_CLAUSES;
+pub const MAX_PROTOCOL_VERSION: u64 = pver::PROTOCOL_VERSION_SCRIPT_ARKOOR;
 
 /// The bark client version sent in HandshakeRequest. Exposed so
 /// alternate callers (e.g. integration tests) send the same string a
@@ -155,7 +169,13 @@ pub const MAX_NB_MAILBOX_ARKOOR_VTXOS: usize = 100;
 /// The maximum number of inputs of a board funding tx
 pub const MAX_NB_BOARD_FUNDING_INPUTS: usize = 100;
 
-/// The maximum number of input vtxos of a single round participation
+/// The maximum size in bytes of a board cosign attestation.
+///
+/// The client returns the attestation unchanged and doesn't interpret it.
+pub const MAX_BOARD_COSIGN_ATTESTATION_SIZE: usize = 256;
+
+/// The maximum number of input VTXOs of one round participation, interactive
+/// or delegated. The wallet caps the scheduled refreshes it plans at this.
 pub const MAX_NB_ROUND_PARTICIPATION_INPUTS: usize = 1000;
 
 

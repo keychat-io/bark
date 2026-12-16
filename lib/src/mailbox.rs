@@ -19,6 +19,7 @@ pub enum MailboxType {
 	LnRecvPendingPayment,
 	RecoveryVtxoId,
 	LnSendFinished,
+	BoardVtxoCreated,
 }
 
 impl MailboxType {
@@ -30,6 +31,7 @@ impl MailboxType {
 			MailboxType::LnRecvPendingPayment => "ln-recv-pending",
 			MailboxType::RecoveryVtxoId => "recovery-vtxo-id",
 			MailboxType::LnSendFinished => "ln-send-finished",
+			MailboxType::BoardVtxoCreated => "board-vtxo-created",
 		}
 	}
 
@@ -51,6 +53,7 @@ impl TryFrom<u32> for MailboxType {
 			2 => Ok(MailboxType::LnRecvPendingPayment),
 			3 => Ok(MailboxType::RecoveryVtxoId),
 			4 => Ok(MailboxType::LnSendFinished),
+			5 => Ok(MailboxType::BoardVtxoCreated),
 			_ => Err("invalid mailbox type"),
 		}
 	}
@@ -64,6 +67,7 @@ impl From<MailboxType> for u32 {
 			MailboxType::LnRecvPendingPayment => 2,
 			MailboxType::RecoveryVtxoId => 3,
 			MailboxType::LnSendFinished => 4,
+			MailboxType::BoardVtxoCreated => 5,
 		}
 	}
 }
@@ -84,6 +88,7 @@ impl FromStr for MailboxType {
 			v if v == MailboxType::LnRecvPendingPayment.as_str() => Ok(MailboxType::LnRecvPendingPayment),
 			v if v == MailboxType::RecoveryVtxoId.as_str() => Ok(MailboxType::RecoveryVtxoId),
 			v if v == MailboxType::LnSendFinished.as_str() => Ok(MailboxType::LnSendFinished),
+			v if v == MailboxType::BoardVtxoCreated.as_str() => Ok(MailboxType::BoardVtxoCreated),
 			_ => Err("invalid mailbox type"),
 		}
 	}
@@ -259,9 +264,9 @@ impl MailboxAuthorization {
 
 	pub fn new(
 		mailbox_key: &Keypair,
-		expiry: chrono::DateTime<chrono::Local>,
+		expiry: jiff::Timestamp,
 	) -> MailboxAuthorization {
-		let expiry = expiry.timestamp();
+		let expiry = expiry.as_second();
 		let msg = Self::signable_message(expiry);
 		MailboxAuthorization {
 			id: MailboxIdentifier::from_pubkey(mailbox_key.public_key()),
@@ -276,10 +281,8 @@ impl MailboxAuthorization {
 	}
 
 	/// The time at which this authorization expires
-	pub fn expiry(&self) -> chrono::DateTime<chrono::Local> {
-		chrono::DateTime::from_timestamp_secs(self.expiry)
-			.expect("we guarantee valid timestamp")
-			.with_timezone(&chrono::Local)
+	pub fn expiry(&self) -> jiff::Timestamp {
+		crate::util::timestamp_saturating(self.expiry)
 	}
 
 	/// Verify the signature for the mailbox and block hash
@@ -294,7 +297,7 @@ impl MailboxAuthorization {
 	pub fn is_expired(&self) -> bool {
 		// Give some leeway so that clients can check against their now() without issue.
 		const LEEWAY: Duration = Duration::from_secs(5);
-		self.expiry() < (chrono::Local::now() - LEEWAY)
+		self.expiry() < (jiff::Timestamp::now() - LEEWAY)
 	}
 }
 
@@ -309,13 +312,7 @@ impl ProtocolEncoding for MailboxAuthorization {
 	fn decode<R: io::Read + ?Sized>(r: &mut R) -> Result<Self, ProtocolDecodingError> {
 		Ok(Self {
 			id: ProtocolEncoding::decode(r)?,
-			expiry: {
-				let timestamp = i64::from_le_bytes(r.read_byte_array()?);
-				// enforce that timestamp is a valid one
-				let _ = chrono::DateTime::from_timestamp_secs(timestamp)
-					.ok_or_else(|| ProtocolDecodingError::invalid("invalid timestamp"))?;
-				timestamp
-			},
+			expiry: i64::from_le_bytes(r.read_byte_array()?),
 			sig: ProtocolEncoding::decode(r)?,
 		})
 	}
@@ -402,7 +399,7 @@ mod test {
 		let mailbox_key = Keypair::new(&SECP, &mut rand::thread_rng());
 		let mailbox = MailboxIdentifier::from_pubkey(mailbox_key.public_key());
 
-		let expiry = chrono::Local::now() + Duration::from_secs(60);
+		let expiry = jiff::Timestamp::now() + Duration::from_secs(60);
 		let auth = MailboxAuthorization::new(&mailbox_key, expiry);
 		assert_eq!(auth.mailbox(), mailbox);
 		assert!(auth.verify());
@@ -417,12 +414,29 @@ mod test {
 	}
 
 	#[test]
+	fn mailbox_authorization_beyond_year_9999_never_expires() {
+		let mailbox_key = Keypair::new(&SECP, &mut rand::thread_rng());
+		let auth = MailboxAuthorization {
+			id: MailboxIdentifier::from_pubkey(mailbox_key.public_key()),
+			expiry: i64::MAX,
+			sig: SECP.sign_schnorr_with_aux_rand(
+				&MailboxAuthorization::signable_message(i64::MAX), &mailbox_key, &rand::random(),
+			),
+		};
+
+		let decoded = MailboxAuthorization::deserialize(&auth.serialize()).unwrap();
+		assert!(decoded.verify());
+		assert!(!decoded.is_expired());
+	}
+
+	#[test]
 	fn mailbox_type_round_trip() {
 		let ar = MailboxType::ArkoorReceive;
 		let rpc = MailboxType::RoundParticipationCompleted;
 		let ln = MailboxType::LnRecvPendingPayment;
 		let rvi = MailboxType::RecoveryVtxoId;
 		let lsf = MailboxType::LnSendFinished;
+		let bvc = MailboxType::BoardVtxoCreated;
 
 		let cases = [
 			(ar, u32::from(ar), ar.as_str()),
@@ -430,6 +444,7 @@ mod test {
 			(ln, u32::from(ln), ln.as_str()),
 			(rvi, u32::from(rvi), rvi.as_str()),
 			(lsf, u32::from(lsf), lsf.as_str()),
+			(bvc, u32::from(bvc), bvc.as_str()),
 		];
 
 		let mut seen_u32 = std::collections::HashSet::new();

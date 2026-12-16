@@ -8,21 +8,21 @@
 //! actually has.
 //!
 //! Both entry points share the same skeleton:
-//! - [`start_offboard`] selects inputs and derives the offboard key (both
+//! - `start_offboard` selects inputs and derives the offboard key (both
 //!   for `SendOnchain` only), validates fee and dust constraints, and
-//!   returns the action in [`Progress::Start`]; [`lock_vtxos`] then locks
+//!   returns the action in [`Progress::Start`]; `lock_vtxos` then locks
 //!   the inputs under the action id.
-//! - For `SendOnchain` only, [`arkoor_split_offboard`] runs an arkoor to
+//! - For `SendOnchain` only, `arkoor_split_offboard` runs an arkoor to
 //!   produce an exact-sized offboard vtxo plus change, which
-//!   [`register_arkoor_split`] registers with the server.
-//! - Both kinds converge in [`prepare_offboard`], which has the server
+//!   `register_arkoor_split` registers with the server.
+//! - Both kinds converge in `prepare_offboard`, which has the server
 //!   build the offboard tx and validates it
-//!   ([`Progress::OffboardTxPrepared`]), and [`finish_offboard`], which
+//!   ([`Progress::OffboardTxPrepared`]), and `finish_offboard`, which
 //!   signs our forfeits and trades them for the signed offboard tx
 //!   ([`Progress::ReadyForBroadcast`]).
-//! - [`broadcast_offboard`] publishes the signed tx
+//! - `broadcast_offboard` publishes the signed tx
 //!   ([`Progress::AwaitingConfirmations`]).
-//! - [`settle_offboard`] marks the vtxos spent and finalises the movement
+//! - `settle_offboard` marks the vtxos spent and finalises the movement
 //!   once the tx has enough confirmations.
 
 mod recovery;
@@ -99,7 +99,7 @@ pub struct Offboard {
 	// Set at start, immutable thereafter:
 	pub id: WalletActionId,
 	#[serde(default)]
-	pub initiated_at: Option<chrono::DateTime<chrono::Local>>,
+	pub initiated_at: Option<jiff::Timestamp>,
 	pub destination: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
 	#[serde(with = "bitcoin::amount::serde::as_sat")]
 	pub onchain_output_amount: Amount,
@@ -126,8 +126,8 @@ impl Offboard {
 
 /// Which flavour of offboard this action drives.
 ///
-/// `OffboardWhole` is reached from [`Wallet::offboard`] / [`Wallet::offboard_all`]
-/// / [`Wallet::offboard_vtxos`]: the inputs are forfeited directly to
+/// `OffboardWhole` is reached from [`Wallet::offboard_all`] /
+/// [`Wallet::offboard_vtxos`]: the inputs are forfeited directly to
 /// the offboard tx, fees come out of the gross amount.
 ///
 /// `SendOnchain` is reached from [`Wallet::send_onchain`]: the user gives an
@@ -231,7 +231,7 @@ pub enum Progress {
 		#[serde(with = "bitcoin_ext::serde::encodable")]
 		offboard_tx: Transaction,
 		movement_id: MovementId,
-		created_at: chrono::DateTime<chrono::Utc>,
+		created_at: jiff::Timestamp,
 	},
 }
 
@@ -249,7 +249,7 @@ pub(crate) enum ConfirmationOutcome {
 	Lost,
 }
 
-/// User-level spec passed to [`start_offboard`] describing which
+/// User-level spec passed to `start_offboard` describing which
 /// flavour of offboard is being launched.
 pub enum StartOffboardSpec {
 	/// Forfeit whole VTXOs as-is. Caller picks the vtxos; fees are
@@ -572,7 +572,7 @@ pub(crate) async fn start_offboard(
 
 	Ok(Offboard {
 		id,
-		initiated_at: Some(chrono::Local::now()),
+		initiated_at: Some(jiff::Timestamp::now()),
 		kind,
 		destination: destination.into_unchecked(),
 		onchain_output_amount: net_amount,
@@ -949,7 +949,7 @@ async fn adopt_broadcast_offboard(
 		offboard_txid,
 		offboard_tx,
 		movement_id,
-		created_at: chrono::Utc::now(),
+		created_at: jiff::Timestamp::now(),
 	}))
 }
 
@@ -970,7 +970,7 @@ async fn broadcast_offboard(
 		offboard_txid,
 		offboard_tx,
 		movement_id,
-		created_at: chrono::Utc::now(),
+		created_at: jiff::Timestamp::now(),
 	})
 }
 
@@ -1008,7 +1008,7 @@ async fn settle_offboard(
 async fn check_offboard_confirmation(
 	wallet: &Wallet,
 	offboard_tx: &Transaction,
-	created_at: chrono::DateTime<chrono::Utc>,
+	created_at: jiff::Timestamp,
 ) -> anyhow::Result<ConfirmationOutcome> {
 	let offboard_txid = offboard_tx.compute_txid();
 	let required_confs = wallet.inner.config.offboard_required_confirmations;
@@ -1039,9 +1039,9 @@ async fn check_offboard_confirmation(
 			}
 		},
 		Ok(TxStatus::NotFound) => {
-			let age = chrono::Utc::now() - created_at;
-			let grace_period = chrono::Duration::seconds(
-				wallet.inner.config.offboard_lost_tx_grace_period_secs as i64,
+			let age = jiff::Timestamp::now() - created_at;
+			let grace_period = jiff::SignedDuration::from_secs(
+				i64::try_from(wallet.inner.config.offboard_lost_tx_grace_period_secs).unwrap_or(i64::MAX),
 			);
 			if age > grace_period {
 				return Ok(ConfirmationOutcome::Lost);

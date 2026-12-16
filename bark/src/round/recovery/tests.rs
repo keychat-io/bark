@@ -113,6 +113,8 @@ impl RpcState {
 			round_interval: Duration::from_secs(10),
 			nb_round_nonces: 4,
 			max_round_participation_outputs: 4,
+			max_round_participation_inputs: None,
+			max_round_amount: None,
 			vtxo_exit_delta: 24.into(),
 			vtxo_lifetime: 1000.into(),
 			htlc_send_expiry_delta: 72.into(),
@@ -121,6 +123,7 @@ impl RpcState {
 			required_board_confirmations: 1,
 			max_user_invoice_cltv_delta: 100.into(),
 			min_board_amount: Amount::from_sat(330),
+			max_board_amount: None,
 			vtxo_expiry_delta: 1000.into(),
 			offboard_feerate: bitcoin::FeeRate::BROADCAST_MIN,
 			max_offboard_inputs: 100,
@@ -333,6 +336,7 @@ impl tonic::codegen::Service<http::Request<Body>> for Rpc {
 										.map(|v| v.serialize())
 										.collect(),
 									unlock_preimage: None,
+									scheduled_height: r.scheduled_height,
 								});
 							if state.acknowledge.load(Ordering::SeqCst) {
 								return Ok(protos::RoundParticipationResponse { unlock_hash: state.hash().to_byte_array().to_vec(),
@@ -539,6 +543,14 @@ impl Fixture {
 		self.open_with_board_policy(false).await
 	}
 	async fn open_with_board_policy(&self, externally_managed_board_exits: bool) -> Wallet {
+		self.open_with_policies(externally_managed_board_exits, false).await
+	}
+
+	async fn open_with_policies(
+		&self,
+		externally_managed_board_exits: bool,
+		daemon_auto_refresh: bool,
+	) -> Wallet {
 		let network = bitcoin::Network::Regtest;
 		let seed = WalletSeed::new_from_seed(network, &[7; 64]);
 		let db = self.db();
@@ -553,6 +565,7 @@ impl Fixture {
 			.unwrap();
 		}
 		let mut config = Config::network_default(network);
+		config.daemon_auto_refresh = daemon_auto_refresh;
 		config.vtxo_refresh_expiry_threshold = 144.into();
 		config.server_address = self.rpc_address.clone();
 		config.esplora_address = Some(self.chain_address.clone());
@@ -1028,7 +1041,7 @@ async fn stalled_refresh_expiry_orphan_grace_is_read_only_and_recovery_clears_it
 	let wallet = f.open().await;
 	let mid = f.submit_lost(&wallet).await;
 	let movement = wallet.history_movement(mid).await.unwrap();
-	let created = u64::try_from(movement.time.created_at.timestamp()).unwrap();
+	let created = u64::try_from(movement.time.created_at.as_second()).unwrap();
 	let grace = 6 * 60 * 60;
 	wallet.chain().tip().await.unwrap();
 	assert_eq!(
@@ -1234,7 +1247,7 @@ async fn stalled_refresh_expiry_scheduled_orphan_is_quiet_before_its_target() {
 		.is_err());
 	let movement = wallet.history().await.unwrap().pop().unwrap();
 	let grace = 6 * 60 * 60;
-	let now = u64::try_from(movement.time.created_at.timestamp()).unwrap() + grace;
+	let now = u64::try_from(movement.time.created_at.as_second()).unwrap() + grace;
 	wallet.chain().tip().await.unwrap();
 	assert_eq!(
 		wallet.stalled_refresh_expiry(now, grace).await.unwrap(),
@@ -1541,10 +1554,11 @@ async fn refresh_recovery_delegated_rejected_attempt_can_retry_reduced_inputs_on
 		.await
 		.unwrap();
 	let mid = movement.id();
+	let _guard = wallet.refresh_recovery_lock().await.unwrap();
 	movement.stop();
 	f.state.reject_next_submission.store(true, Ordering::SeqCst);
 	let error = wallet
-		.join_next_round_delegated_with_movement(combined, mid)
+		.join_delegated_round_inner_locked(combined, mid, None)
 		.await
 		.err()
 		.unwrap();
@@ -1574,7 +1588,7 @@ async fn refresh_recovery_delegated_rejected_attempt_can_retry_reduced_inputs_on
 		.await
 		.unwrap();
 	let error = wallet
-		.join_next_round_delegated_with_movement(second.clone(), mid)
+		.join_delegated_round_inner_locked(second.clone(), mid, None)
 		.await
 		.err()
 		.unwrap();
@@ -1593,6 +1607,77 @@ async fn refresh_recovery_delegated_rejected_attempt_can_retry_reduced_inputs_on
 		wallet.history_movement(mid).await.unwrap().status,
 		MovementStatus::Pending
 	);
+}
+
+#[tokio::test]
+async fn bark_native_future_schedule_survives_reopen_without_movement_or_input_lock() {
+	let f = Fixture::new().await;
+	f.state.acknowledge.store(true, Ordering::SeqCst);
+	let wallet = f.open_with_policies(false, true).await;
+	let part = f.participation(&wallet).await;
+	let input = part.inputs[0].id();
+	let round = wallet.join_delegated_round(part, None, Some(100_050.into())).await.unwrap();
+	let id = round.id();
+	drop(wallet);
+
+	let wallet = f.open_with_policies(false, true).await;
+	let rounds = wallet.pending_round_states().await.unwrap();
+	assert_eq!(rounds.len(), 1);
+	assert_eq!(rounds[0].id(), id);
+	assert_eq!(rounds[0].state().scheduled_height(), Some(100_050.into()));
+	assert_eq!(rounds[0].state().movement_id(), None);
+	assert_eq!(wallet.spendable_vtxos().await.unwrap()[0].id(), input);
+	assert!(wallet.history().await.unwrap().is_empty());
+	assert_eq!(f.state.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scheduled_issued_with_different_inputs_stays_pending_without_forfeits() {
+	let f = Fixture::new().await;
+	f.state.acknowledge.store(true, Ordering::SeqCst);
+	let wallet = f.open().await;
+	let part = f.participation(&wallet).await;
+	let input = part.inputs[0].id();
+	let round = wallet.join_delegated_round_identified(
+		part, Some(RoundMovement::Refresh), Some(100_050.into()), Some("different-inputs"),
+	).await.unwrap();
+	let mid = round.state().movement_id().unwrap();
+	wallet.inner.movements.patch_metadata(mid, &serde_json::json!({
+		"keychat_scheduled_next_check": 0,
+	})).await.unwrap();
+	f.state.wrong_inputs.store(true, Ordering::SeqCst);
+	let mut locked = wallet.lock_wait_round_state(round.id()).await.unwrap().unwrap();
+	let error = locked.sync(&wallet).await.unwrap_err();
+	assert!(format!("{error:#}").contains("different delegated round inputs"));
+	assert!(!locked.state().sent_forfeit_sigs);
+	assert_eq!(wallet.history_movement(mid).await.unwrap().status, MovementStatus::Pending);
+	assert_eq!(wallet.get_vtxo_by_id(input).await.unwrap().state, VtxoState::Spendable);
+	assert!(wallet.spendable_vtxos().await.unwrap().is_empty());
+	assert_eq!(f.state.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn disabled_background_refresh_never_submits_or_queries_a_schedule() {
+	let f = Fixture::new().await;
+	let wallet = f.open().await;
+	let part = f.participation(&wallet).await;
+	let input = part.inputs[0].id();
+	assert!(!wallet.config().daemon_auto_refresh);
+	// A flush would need the transport, so these calls must return even when
+	// neither the chain source nor Ark server can be reached.
+	for task in &f.tasks {
+		task.abort();
+	}
+	assert!(wallet.flush_refresh_schedule_if_due().await.unwrap().is_none());
+	assert!(wallet.flush_refresh_schedule_and_maintain_if_due().await.unwrap().is_none());
+	assert!(wallet.flush_refresh_schedule().await.unwrap().submitted.is_empty());
+	assert!(wallet.shutdown_refresh_manager().await.unwrap().submitted.is_empty());
+	assert!(wallet.request_delegated_refresh(Vec::new(), None).await.unwrap().is_empty());
+	assert_eq!(wallet.interactive_refresh_set(vec![input]).await.unwrap(), vec![input]);
+	assert!(wallet.pending_round_states().await.unwrap().is_empty());
+	assert!(wallet.history().await.unwrap().is_empty());
+	assert_eq!(f.state.submits.load(Ordering::SeqCst), 0);
+	assert_eq!(f.state.statuses.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1846,9 +1931,13 @@ async fn upgrade_approved_manual_and_automatic_rounds_never_shrink_or_redelegate
 		};
 		let bytes = rmp_serde::to_vec(&crate::persist::models::SerdeRoundState::from(&round)).unwrap();
 		let decoded: crate::persist::models::SerdeRoundState = rmp_serde::from_slice(&bytes).unwrap();
-		let mut reopened = RoundState::from(decoded);
-		assert!(reopened.sync(&wallet).await.is_err());
-		assert_eq!(serde_json::to_value(&reopened.participation).unwrap(), terms);
+		let reopened = RoundState::from(decoded);
+		let mut original = wallet.lock_wait_round_state(stored.id()).await.unwrap().unwrap();
+		*original.state_mut() = reopened;
+		wallet.inner.db.update_round_state(&original).await.unwrap();
+		let error = original.sync(&wallet).await.unwrap_err();
+		assert!(error.to_string().contains("original authorization owner"));
+		assert_eq!(serde_json::to_value(&original.state().participation).unwrap(), terms);
 		assert_eq!(wallet.get_vtxo_by_id(input).await.unwrap().state,
 			crate::vtxo::VtxoState::Locked { holder: Some(mid.into()) });
 		assert_eq!(f.state.submits.load(Ordering::SeqCst), 1);
@@ -2160,6 +2249,7 @@ async fn direct_receipt_movement_failure_keeps_checkpoint_and_attempts_recovery_
 	assert_eq!(wallet.spendable_vtxos().await.unwrap().len(), 1);
 	assert!(wallet.history().await.unwrap().is_empty());
 	assert_eq!(*f.state.recovery_posts.lock(), vec![vec![id.to_bytes().to_vec()]]);
+	f.state.hold_recovery_post.store(false, Ordering::SeqCst);
 	f.state.recovery_post_release.notify_one();
 	assert!(receive.await.unwrap().is_break());
 	assert_eq!(wallet.get_mailbox_checkpoint().await.unwrap(), 0);
@@ -2172,9 +2262,11 @@ async fn direct_receipt_movement_failure_keeps_checkpoint_and_attempts_recovery_
 	assert!(wallet.process_mailbox_message(message).await.is_continue());
 	assert_eq!(wallet.get_mailbox_checkpoint().await.unwrap(), 1);
 	assert_eq!(wallet.spendable_vtxos().await.unwrap().len(), 1);
-	// Redelivery deduplicates the already stored coin; it cannot recreate history.
-	assert!(wallet.history().await.unwrap().is_empty());
-	assert_eq!(f.state.recovery_posts.lock().len(), 1);
+	// Redelivery repairs history and retries the unavailable recovery post without a second credit.
+	let [movement]: [crate::movement::Movement; 1] = wallet.history().await.unwrap().try_into().expect("one repaired receipt");
+	assert_eq!(movement.status, MovementStatus::Successful);
+	assert_eq!(movement.output_vtxos, [id]);
+	assert_eq!(*f.state.recovery_posts.lock(), vec![vec![id.to_bytes().to_vec()]; 2]);
 }
 
 #[tokio::test]
@@ -2215,7 +2307,7 @@ async fn epoch_recovery_replay_replaces_only_resolved_foreign_evidence() {
 	let body = epoch_recovery_body_at(&f, &probe, f.state.server, index).await;
 	let unresolved = epoch_recovery_body_at(&f, &probe, f.state.server, index + 500).await;
 	evidence
-		.store_vtxo_key(index, body.user_pubkey())
+		.store_vtxo_key(index, body.user_pubkey().unwrap())
 		.await
 		.unwrap();
 	evidence
@@ -3047,7 +3139,7 @@ async fn refresh_recovery_wrong_inputs_keep_hint_and_later_recover_original() {
 	wallet.recover_refresh_submissions_locked().await.unwrap();
 	assert_eq!(f.state.statuses.load(Ordering::SeqCst), 1); // Existing check interval still applies.
 	wallet.inner.movements.patch_metadata(mid, &serde_json::json!({
-		"keychat_refresh_notification_checks": { f.state.hash().to_string(): chrono::Utc::now().timestamp() - 61 },
+		"keychat_refresh_notification_checks": { f.state.hash().to_string(): jiff::Timestamp::now().as_second() - 61 },
 	})).await.unwrap();
 	drop(wallet);
 	let wallet = f.open().await;
@@ -3110,8 +3202,8 @@ async fn refresh_recovery_bad_reply_does_not_block_other_original_in_same_pass()
 		for mid in [bad_mid, healthy_mid] {
 			wallet.inner.movements.patch_metadata(mid, &serde_json::json!({
 				"keychat_refresh_notification_checks": {
-					bad_hash.to_string(): chrono::Utc::now().timestamp() - 120,
-					f.state.hash().to_string(): chrono::Utc::now().timestamp() - 61,
+					bad_hash.to_string(): jiff::Timestamp::now().as_second() - 120,
+					f.state.hash().to_string(): jiff::Timestamp::now().as_second() - 61,
 				},
 			})).await.unwrap();
 		}

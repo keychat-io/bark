@@ -31,7 +31,7 @@ use ark::rounds::{
 };
 use ark::tree::signed::{
 	CachedSignedVtxoTree, HashlockVersion, UnlockHash, UnlockPreimage, UnsignedVtxoTree,
-	VtxoLeafSpec, VtxoTreeSpec,
+	VtxoLeafSpec, VtxoTreeSpec, check_leaf_keys,
 };
 use server_log::{LogMsg, RoundVtxoCreated};
 use server_rpc::MAX_NB_ROUND_PARTICIPATION_INPUTS;
@@ -181,6 +181,7 @@ pub struct RoundData {
 	nb_vtxo_nonces: usize,
 	max_vtxo_amount: Option<Amount>,
 	max_round_amount: Option<Amount>,
+	server_pubkey: PublicKey,
 }
 
 pub struct InteractiveParticipation {
@@ -431,6 +432,20 @@ impl CollectingPayments {
 				);
 				bail!("incorrect number of cosign nonces per set");
 			}
+
+			// the leaf outputs of the vtxo tree are locked to the user key
+			if output.vtxo.policy.user_pubkey().is_none() {
+				bail!("output policy of type {} is unsupported",
+					output.vtxo.policy.policy_type(),
+				);
+			}
+
+			check_leaf_keys(
+				&output.vtxo,
+				Some(output.cosign_pubkey),
+				self.round_data.server_pubkey,
+				&[self.cosign_key.public_key()],
+			).badarg("invalid output keys")?;
 
 			if self.inputs_per_cosigner.contains_key(&output.cosign_pubkey) || !cosign_pubkeys.insert(output.cosign_pubkey) {
 				client_rslog!(RoundUserDuplicateCosignPubkey, self.round_step,
@@ -723,6 +738,11 @@ impl CollectingPayments {
 		}
 
 		for output in &participation.outputs {
+			// A participation stored before the submit check existed would fail the whole round.
+			check_leaf_keys(&output.vtxo_request, None, self.round_data.server_pubkey, &[])
+				.context("invalid output keys")
+				.map_err(ProcessHarkParticipationError::BadParticipation)?;
+
 			if let Some(max) = self.round_data.max_vtxo_amount {
 				if output.vtxo_request.amount > max {
 					client_rslog!(RoundUserBadOutputAmount, self.round_step,
@@ -1000,7 +1020,8 @@ impl CollectingPayments {
 			expiry_height,
 			srv.config.vtxo_exit_delta,
 			vec![self.cosign_key.public_key()],
-		);
+		).context("error constructing VTXO tree")
+			.map_err(RoundError::Recoverable)?;
 		if srv.config.round_legacy_hashlock_clauses {
 			warn!("Building round vtxo tree with legacy v0 hashlock clauses. \
 				This should only ever happen in tests.");
@@ -1657,6 +1678,7 @@ async fn perform_round(
 		nb_vtxo_nonces: srv.config.nb_round_nonces,
 		max_vtxo_amount: srv.config.max_vtxo_amount,
 		max_round_amount: srv.config.max_round_amount,
+		server_pubkey: srv.server_pubkey,
 	};
 
 	let mut round_state = RoundState::CollectingPayments(CollectingPayments::new(
@@ -2068,6 +2090,12 @@ impl Server {
 		inputs: &[SelfSignedInput],
 		vtxo_requests: &[SignedVtxoRequest],
 	) -> anyhow::Result<()> {
+		// Each attestation hashes all outputs, so bound them first.
+		let max_outputs = self.config.max_round_participation_outputs;
+		if vtxo_requests.len() > max_outputs {
+			return badarg!("too many outputs, maximum is {}", max_outputs);
+		}
+
 		// The lookup below refuses a list with repeated ids, but reports it
 		// as a missing vtxo.
 		let mut unique_inputs = HashSet::with_capacity(inputs.len());
@@ -2146,6 +2174,10 @@ impl Server {
 		let input_vtxos = vtxos.iter().map(|v| v.vtxo.clone()).collect::<Vec<_>>();
 		let refresh_height = scheduled_height.unwrap_or(chain_tip);
 		validate_payment_amounts(&input_vtxos, outputs.iter())?;
+		for output in &outputs {
+			check_leaf_keys(&output.vtxo_request, None, self.server_pubkey, &[])
+				.badarg("invalid output keys")?;
+		}
 		validate_refresh_fee(
 			&input_vtxos, outputs.iter(), &self.config.fees.refresh, refresh_height,
 		).badarg("refresh fee check failed")?;
@@ -2252,6 +2284,7 @@ mod tests {
 			nb_vtxo_nonces: max_output_vtxos / 3 + 1, // add 1 for rounding
 			max_vtxo_amount: None,
 			max_round_amount: None,
+			server_pubkey: Keypair::new(&SECP, &mut rand::thread_rng()).public_key(),
 		};
 		CollectingPayments::new(0.into(), 0, round_data, OwnedVtxoFluxGuard::dummy(), None, None)
 	}
@@ -2301,6 +2334,26 @@ mod tests {
 		assert_eq!(state.all_outputs.len(), 1);
 		assert_eq!(state.inputs_per_cosigner.len(), 1);
 		assert_eq!(1, state.inputs_per_cosigner.get(&outputs[0].cosign_pubkey).unwrap().len());
+	}
+
+	#[test]
+	fn validate_payment_data_refuses_the_round_cosign_key_as_leaf_cosign_key() {
+		let state = create_collecting_payments(2);
+		let input_ids = vec![VTXO_VECTORS.round1_vtxo.id()];
+		let mut output = create_signed_req(10_000, &state.round_data);
+		output.cosign_pubkey = state.cosign_key.public_key();
+
+		state.validate_payment_data(state.round_attempt_challenge, &input_ids, &[output]).unwrap_err();
+	}
+
+	#[test]
+	fn validate_payment_data_refuses_the_server_key_as_leaf_user_key() {
+		let state = create_collecting_payments(2);
+		let input_ids = vec![VTXO_VECTORS.round1_vtxo.id()];
+		let mut output = create_signed_req(10_000, &state.round_data);
+		output.vtxo.policy = VtxoPolicy::new_pubkey(state.round_data.server_pubkey);
+
+		state.validate_payment_data(state.round_attempt_challenge, &input_ids, &[output]).unwrap_err();
 	}
 
 	// A participation whose attestations were checked against the challenge

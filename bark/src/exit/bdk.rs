@@ -7,6 +7,7 @@ use log::warn;
 use crate::Wallet;
 use crate::exit::{Exit, ExitProgressStatus};
 use crate::onchain::{CpfpError, MakeCpfpFees, DEFAULT_INCREMENTAL_RELAY_FEE};
+use crate::onchain::checks;
 
 /// Exit transactions should only be RBF'ed if the new requested fee rate
 /// is strictly greater than the current package rate.
@@ -103,6 +104,7 @@ impl Exit {
 					},
 					Err(e) => return Err(e.into()),
 				};
+				checks::check_spends_fee_anchor(&tx, &req.exit_tx)?;
 				onchain.store_signed_p2a_cpfp(&tx).await?;
 				tx
 			};

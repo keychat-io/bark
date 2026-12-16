@@ -145,7 +145,7 @@ impl InputSelection {
 
 	/// Select VTXOs from the given candidates to cover the provided amount.
 	///
-	/// Candidates are selected soonest-expiring-first; see [InputScanner::cover_amount] for
+	/// Candidates are selected soonest-expiring-first; see `InputScanner::cover_amount` for
 	/// how the input limit affects this. The selection is returned
 	/// soonest-expiring-first.
 	///
@@ -168,7 +168,7 @@ where
 	/// Select VTXOs from the given candidates to cover the provided amount plus the fee
 	/// computed by the configured [InputSelection::fee_scheme].
 	///
-	/// Candidates are selected soonest-expiring-first; see [InputScanner::cover_amount]
+	/// Candidates are selected soonest-expiring-first; see `InputScanner::cover_amount`
 	/// for how the input limit affects this. The selection is returned
 	/// soonest-expiring-first.
 	///

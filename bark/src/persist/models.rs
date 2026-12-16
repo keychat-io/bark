@@ -11,12 +11,13 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use bitcoin::{Amount, Transaction};
-use bitcoin::secp256k1::{Keypair, PublicKey};
-use bitcoin_ext::BlockHeight;
+use bitcoin::{Amount, Psbt, Transaction};
+use bitcoin::secp256k1::{schnorr, Keypair, PublicKey};
+use bitcoin_ext::{BlockDelta, BlockHeight};
 use lightning_invoice::Bolt11Invoice;
 
 use ark::{Vtxo, VtxoId, VtxoPolicy, VtxoRequest};
+use ark::board::UncheckedBoardParams;
 use ark::vtxo::Full;
 use ark::mailbox::MailboxIdentifier;
 use ark::tree::signed::{UnlockHash, VtxoTreeSpec};
@@ -24,6 +25,7 @@ use ark::lightning::{PaymentHash, Preimage};
 use ark::rounds::RoundSeq;
 
 use crate::WalletVtxo;
+use crate::actions::WalletActionId;
 use crate::exit::{ExitState, ExitTxOrigin, ExitVtxo};
 use crate::movement::MovementId;
 use crate::lock_manager::LockGuard;
@@ -170,6 +172,45 @@ pub struct PendingBoard {
 	pub movement_id: MovementId,
 }
 
+/// A board cosigned through the board service. Written once, never deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBoard {
+	pub action_id: WalletActionId,
+	#[serde(with = "bitcoin_ext::serde::psbt")]
+	pub funding_psbt: Psbt,
+	pub movement_id: MovementId,
+	pub user_pubkey: PublicKey,
+	pub server_pubkey: PublicKey,
+	pub ephemeral_server_pubkey: PublicKey,
+	pub expiry_height: BlockHeight,
+	pub exit_delta: BlockDelta,
+	#[serde(with = "bitcoin::amount::serde::as_sat")]
+	pub vtxo_amount: Amount,
+	pub funding_vout: u32,
+	pub exit_sig: schnorr::Signature,
+	/// Opaque to bark, returned to the server unchanged.
+	#[serde(with = "bitcoin_ext::serde::bytes")]
+	pub cosign_attestation: Vec<u8>,
+	/// Original funding confirmation gate for externally authorized exits.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub required_confirmations: Option<u32>,
+}
+
+impl StoredBoard {
+	pub fn params(&self) -> UncheckedBoardParams {
+		UncheckedBoardParams {
+			user_pubkey: self.user_pubkey,
+			server_pubkey: self.server_pubkey,
+			ephemeral_server_pubkey: self.ephemeral_server_pubkey,
+			expiry_height: self.expiry_height,
+			exit_delta: self.exit_delta,
+			vtxo_amount: self.vtxo_amount,
+			unsigned_funding_tx: self.funding_psbt.unsigned_tx.clone(),
+			funding_vout: self.funding_vout,
+		}
+	}
+}
+
 /// Replay-protection record for a fully-settled outgoing lightning send.
 ///
 /// Written when a payment is acknowledged with a valid preimage; never
@@ -179,7 +220,7 @@ pub struct PendingBoard {
 pub struct PaidInvoice {
 	pub payment_hash: PaymentHash,
 	pub preimage: Preimage,
-	pub paid_at: chrono::DateTime<chrono::Local>,
+	pub paid_at: jiff::Timestamp,
 }
 
 /// Permanent record of a fully-settled incoming lightning receive.
@@ -192,7 +233,7 @@ pub struct SettledLightningReceive {
 	pub preimage: Preimage,
 	pub invoice: Bolt11Invoice,
 	pub amount: Amount,
-	pub settled_at: chrono::DateTime<chrono::Local>,
+	pub settled_at: jiff::Timestamp,
 }
 
 /// Persistable view of an [ExitVtxo].
@@ -382,7 +423,8 @@ enum SerdeRoundFlowState<'a> {
 		scheduled_height: Option<BlockHeight>,
 	},
 
-	/// A delegated participation replacing itself with a fresh submission
+	/// A delegated participation that lost inputs, from wallets up to 0.9.0.
+	/// Retain the old identity so sync can keep an identified refresh reserved.
 	Redelegating {
 		scheduled_height: Option<BlockHeight>,
 	},
@@ -421,9 +463,7 @@ impl<'a> From<&'a RoundFlowState> for SerdeRoundFlowState<'a> {
 				}
 			},
 			RoundFlowState::Redelegating { scheduled_height } => {
-				SerdeRoundFlowState::Redelegating {
-					scheduled_height: *scheduled_height,
-				}
+				SerdeRoundFlowState::Redelegating { scheduled_height: *scheduled_height }
 			},
 			RoundFlowState::InteractivePending => SerdeRoundFlowState::InteractivePending,
 			RoundFlowState::InteractiveOngoing { round_seq, attempt_seq, state } => {
@@ -530,8 +570,9 @@ mod test {
 	use bitcoin_ext::BlockHeight;
 
 	use crate::exit::{ExitState, ExitTxOrigin};
+	use crate::round::RoundFlowState;
 	use crate::vtxo::VtxoState;
-	use super::SerdeAttemptState;
+	use super::{SerdeAttemptState, SerdeRoundFlowState};
 
 	#[test]
 	/// Each struct stored as JSON in the database should have test to check for backwards compatibility
@@ -669,5 +710,24 @@ mod test {
 			},
 			_ => panic!("wrong variant"),
 		}
+	}
+
+	/// A `Redelegating` state from wallets up to 0.9.0 retains its recovery context.
+	#[test]
+	fn test_serialized_redelegating_keeps_legacy_height() {
+		// The shape up to 0.9.0: the variant held only the scheduled height.
+		#[derive(serde::Serialize)]
+		enum LegacyRoundFlowState {
+			Redelegating { scheduled_height: Option<BlockHeight> },
+		}
+
+		let legacy = rmp_serde::to_vec(&LegacyRoundFlowState::Redelegating {
+			scheduled_height: Some(BlockHeight::new(123_456)),
+		}).unwrap();
+		let flow = RoundFlowState::from(
+			rmp_serde::from_slice::<SerdeRoundFlowState>(&legacy).unwrap(),
+		);
+		assert!(matches!(flow, RoundFlowState::Redelegating { scheduled_height }
+			if scheduled_height == Some(BlockHeight::new(123_456))));
 	}
 }

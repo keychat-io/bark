@@ -23,7 +23,9 @@ pub use server::config::{self, Config};
 use server::database::Db;
 use server::database::htlc_vtxo::{self, HtlcVtxo};
 
-use crate::daemon::captaind::proxy::{ArkRpcProxy, ArkRpcProxyServer, MailboxRpcProxy};
+use crate::daemon::captaind::proxy::{
+	ArkRpcProxy, ArkRpcProxyServer, ArkRpcProxyServerBuilder, MailboxRpcProxy,
+};
 use crate::daemon::watchmand::Watchmand;
 use crate::{Bitcoind, Daemon, DaemonHelper, TestContext};
 use crate::daemon::{DaemonState, LogHandler, STDOUT_LOGFILE};
@@ -59,6 +61,7 @@ pub type ArkClient = rpc::ArkServiceClient<
 	tonic::service::interceptor::InterceptedService<tonic::transport::Channel, PverInterceptor>,
 >;
 pub type MailboxClient = rpc::mailbox::MailboxServiceClient<tonic::transport::Channel>;
+pub type BoardClient = rpc::board::BoardServiceClient<tonic::transport::Channel>;
 pub type WalletAdminClient = rpc::admin::WalletAdminServiceClient<tonic::transport::Channel>;
 pub type RoundAdminClient = rpc::admin::RoundAdminServiceClient<tonic::transport::Channel>;
 pub type WatchmanAdminClient = rpc::admin::WatchmanAdminServiceClient<tonic::transport::Channel>;
@@ -252,6 +255,10 @@ impl Captaind {
 		MailboxClient::connect(self.ark_url()).await.expect("can't connect server public rpc")
 	}
 
+	pub async fn get_board_public_rpc(&self) -> BoardClient {
+		BoardClient::connect(self.ark_url()).await.expect("can't connect server public rpc")
+	}
+
 	/// Wait until the server has seen the HTLCs of a lightning receive.
 	///
 	/// The hold plugin accepts the invoice before the server picks that up,
@@ -267,16 +274,21 @@ impl Captaind {
 		), "unexpected lightning receive status: {status:?}");
 	}
 
+	/// A proxy in front of this server that passes every call through.
+	pub async fn proxy(&self) -> ArkRpcProxyServerBuilder {
+		ArkRpcProxyServerBuilder::new(
+			self.get_public_rpc().await,
+			self.get_mailbox_public_rpc().await,
+			self.get_board_public_rpc().await,
+		)
+	}
+
 	pub async fn start_proxy_no_mailbox(&self, proxy: impl ArkRpcProxy) -> ArkRpcProxyServer {
-		let ark = (proxy, self.get_public_rpc().await);
-		let mailbox = ((), self.get_mailbox_public_rpc().await);
-		ArkRpcProxyServer::start(ark, mailbox).await
+		self.proxy().await.ark(proxy).start().await
 	}
 
 	pub async fn start_proxy_with_mailbox(&self, ark: impl ArkRpcProxy, mailbox: impl MailboxRpcProxy) -> ArkRpcProxyServer {
-		let ark = (ark, self.get_public_rpc().await);
-		let mailbox = (mailbox, self.get_mailbox_public_rpc().await);
-		ArkRpcProxyServer::start(ark, mailbox).await
+		self.proxy().await.ark(ark).mailbox(mailbox).start().await
 	}
 
 	pub async fn get_wallet_rpc(&self) -> WalletAdminClient {
@@ -383,6 +395,11 @@ impl Captaind {
 			.expect("no watchmand attached to this captaind; enable it with CaptaindBuilder::watchmand")
 	}
 
+	/// The watchmand accompanying this captaind, if it has one.
+	pub fn try_watchmand(&self) -> Option<&Watchmand> {
+		self.inner.watchmand.get()
+	}
+
 	/// Attach the watchmand process accompanying this captaind.
 	pub fn attach_watchmand(&self, watchmand: Watchmand) {
 		if self.inner.watchmand.set(watchmand).is_err() {
@@ -476,7 +493,7 @@ impl Captaind {
 	///
 	/// Callers wanting to wait for a fresh issuance should capture the baseline
 	/// with this helper before triggering the issuance, then pass it to
-	/// [`wait_for_vtxopool_issuance_after`]. Sampling only after the trigger
+	/// [`Self::wait_for_vtxopool_issuance_after`]. Sampling only after the trigger
 	/// races the issuance path, which since the chain-tip rewire can complete
 	/// before the waiter reads the state.
 	pub fn vtxopool_last_issuance(&self) -> Option<Txid> {
@@ -533,6 +550,22 @@ impl Captaind {
 	}
 }
 
+/// Serialize the config for captaind 0.9.0 and older, which read [[cln_array]].
+fn release_config_pre_091(cfg: &Config) -> anyhow::Result<String> {
+	let mut value = toml::Value::try_from(cfg).context("error serializing server config")?;
+	let table = value.as_table_mut().context("server config is not a table")?;
+	if let Some(mut cln) = table.remove("cln") {
+		cln.as_table_mut().context("cln config is not a table")?
+			.insert("priority".into(), toml::Value::Integer(1));
+		table.insert("cln_array".into(), toml::Value::Array(vec![cln]));
+	}
+	// Releases before the board service read the trust depth from the old key.
+	if let Some(depth) = table.get("board_trust_confirmations").cloned() {
+		table.insert("required_board_confirmations".into(), depth);
+	}
+	Ok(toml::to_string_pretty(&value)?)
+}
+
 #[async_trait]
 impl DaemonHelper for CaptaindHelper {
 	fn name(&self) -> &str {
@@ -562,6 +595,7 @@ impl DaemonHelper for CaptaindHelper {
 		let public_port = pick_port();
 		let admin_port = pick_port();
 		let integration_port = pick_port();
+		let internal_port = pick_port();
 
 		let public_address = format!("0.0.0.0:{}", public_port);
 		let admin_address = format!("127.0.0.1:{}", admin_port);
@@ -575,7 +609,14 @@ impl DaemonHelper for CaptaindHelper {
 			max_pending_accept_reset_streams: None,
 			admin_address: Some(SocketAddr::from_str(admin_address.as_str())?),
 			integration_address: Some(SocketAddr::from_str(integration_address.as_str())?),
+			internal_address: Some(SocketAddr::from(([127, 0, 0, 1], internal_port))),
 		};
+
+		// A restart moves the internal rpc, so point the watchmand at the new port.
+		if let Some(watchmand) = self.watchmand.get() {
+			watchmand.config_mut().captaind_internal_url =
+				Some(format!("http://127.0.0.1:{internal_port}"));
+		}
 
 		Ok(())
 	}
@@ -592,9 +633,16 @@ impl DaemonHelper for CaptaindHelper {
 
 		let config_path = data_dir.join(CAPTAIND_CONFIG_FILE);
 		info!("Preparing to create configuration file at: {}", config_path.display());
-		let mut config_file = fs::File::create(&config_path).unwrap();
-		self.cfg.lock().write_into(&mut config_file)
-			.with_context(|| format!("error writing server config to '{}'", config_path.display()))?;
+		// TODO: Remove once 0.9.1 has been released
+		if self.exec.lock().is_some() {
+			let s = release_config_pre_091(&self.cfg.lock())?;
+			fs::write(&config_path, s)
+				.with_context(|| format!("error writing server config to '{}'", config_path.display()))?;
+		} else {
+			let mut config_file = fs::File::create(&config_path).unwrap();
+			self.cfg.lock().write_into(&mut config_file)
+				.with_context(|| format!("error writing server config to '{}'", config_path.display()))?;
+		}
 		info!("Configuration file successfully created at: {}", config_path.display());
 
 		if first_run {

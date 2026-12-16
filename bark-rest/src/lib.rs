@@ -26,13 +26,13 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use axum::routing::get;
-use chrono::{DateTime, Utc};
 use log::{error, warn, info};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use axum::http::{header, Method, HeaderValue};
 use tower_http::cors::CorsLayer;
 use utoipa::{Modify, OpenApi};
+use utoipa::openapi::{Content, Ref, ResponseBuilder};
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa_axum::router::OpenApiRouter;
 
@@ -110,6 +110,9 @@ All endpoints return JSON. Amounts are denominated in satoshis.";
 		version = CRATE_VERSION,
 		description = API_DESCRIPTION,
 	),
+	components(schemas(
+		error::UnauthorizedError,
+	)),
 	security(
 		("bearer" = []),
 	),
@@ -123,13 +126,15 @@ pub struct ApiDoc;
 /// list, because entries inside the derive attribute cannot be conditioned on
 /// a feature.
 pub fn api_doc() -> utoipa::openapi::OpenApi {
-	#[allow(unused_mut)]
 	let mut doc = ApiDoc::openapi();
 
 	#[cfg(feature = "nwc")]
 	{
 		doc = doc.nest("/api/v1/nwc", api::v1::nwc::NwcApiDoc::openapi());
 	}
+
+	// Must run last, so that it also sees the operations nested above.
+	UnauthorizedResponse.modify(&mut doc);
 
 	doc
 }
@@ -149,6 +154,49 @@ impl Modify for BearerSecurity {
 					.build(),
 			),
 		);
+	}
+}
+
+/// The name of the reusable 401 response in the OpenAPI components.
+const UNAUTHORIZED_RESPONSE: &str = "Unauthorized";
+
+/// Adds a 401 response to every operation that requires the auth token.
+///
+/// The auth check is not in the endpoint handlers, so their annotations do
+/// not list the 401. An operation with its own `security` attribute, such as
+/// `/ping`, overrides the global bearer scheme and is skipped.
+struct UnauthorizedResponse;
+
+impl Modify for UnauthorizedResponse {
+	fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+		let components = openapi.components.get_or_insert_with(Default::default);
+		components.responses.insert(
+			UNAUTHORIZED_RESPONSE.into(),
+			ResponseBuilder::new()
+				.description("Missing or invalid auth token")
+				.content(
+					"application/json",
+					Content::new(Some(Ref::from_schema_name("UnauthorizedError"))),
+				)
+				.build()
+				.into(),
+		);
+
+		for item in openapi.paths.paths.values_mut() {
+			let operations = [
+				&mut item.get, &mut item.put, &mut item.post, &mut item.delete,
+				&mut item.options, &mut item.head, &mut item.patch, &mut item.trace,
+			];
+
+			for operation in operations.into_iter().flatten() {
+				if operation.security.is_some() {
+					continue;
+				}
+
+				operation.responses.responses.entry("401".into())
+					.or_insert_with(|| Ref::from_response_name(UNAUTHORIZED_RESPONSE).into());
+			}
+		}
 	}
 }
 
@@ -253,7 +301,7 @@ pub struct ServerState {
 	///
 	/// Note: this map is only stored in memory and not persisted
 	/// to the database, any server restart will clear the map.
-	websocket_tickets: tokio::sync::RwLock<HashMap<String, DateTime<Utc>>>,
+	websocket_tickets: tokio::sync::RwLock<HashMap<String, jiff::Timestamp>>,
 
 	#[cfg(feature = "web-ui")]
 	pub(crate) web: Option<web::WebConfig>,
@@ -427,7 +475,7 @@ impl RestServer {
 		let socket_addr = config.socket_addr();
 
 		if state.auth_token().is_none() {
-			warn!("No auth token configured — all authentication is disabled");
+			warn!("No auth token configured: bearer token authentication is disabled");
 		}
 
 		let router = router

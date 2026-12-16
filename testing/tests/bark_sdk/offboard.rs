@@ -9,10 +9,12 @@ use bitcoin_ext::rpc::RpcApi;
 
 use bark::actions::offboard::Progress;
 use bark::movement::{Movement, MovementStatus, PaymentMethod};
+use bark::vtxo::VtxoState;
 use server_rpc::protos;
 
 use ark_testing::{btc, constants, sat, TestContext};
 use ark_testing::balance::assert_balance_consistent;
+use ark_testing::refresh_schedule::{assert_scheduled_since, refresh_generation};
 use ark_testing::daemon::captaind::{self, ArkClient};
 use ark_testing::util::action_drive_factor;
 
@@ -193,7 +195,7 @@ async fn offboard_rejects_unsigned_finish_response() {
 	let wallet = ctx.bark_sdk("bark", &proxy)
 		.cfg(|c| {
 			c.offboard_required_confirmations = BlockDelta::new(1);
-			c.daemon_manual_sync = true;
+			c.daemon.manual_sync = true;
 		})
 		.boarded(sat(800_000))
 		.create().await;
@@ -240,7 +242,7 @@ async fn offboard_recovers_expired_session_by_repreparing() {
 	let wallet = ctx.bark_sdk("bark", &proxy)
 		.cfg(|c| {
 			c.offboard_required_confirmations = BlockDelta::new(1);
-			c.daemon_manual_sync = true;
+			c.daemon.manual_sync = true;
 		})
 		.boarded(sat(800_000))
 		.create().await;
@@ -314,7 +316,7 @@ async fn offboard_rebroadcasts_evicted_tx_within_grace_period() {
 			c.bitcoind_user = Some(constants::bitcoind::BITCOINRPC_TEST_USER.into());
 			c.bitcoind_pass = Some(String::from(constants::bitcoind::BITCOINRPC_TEST_PASSWORD).into());
 			c.offboard_required_confirmations = BlockDelta::new(1);
-			c.daemon_manual_sync = true;
+			c.daemon.manual_sync = true;
 		})
 		.boarded(sat(800_000))
 		.create().await;
@@ -374,7 +376,7 @@ async fn offboard_reports_lost_tx_after_grace_period() {
 			c.offboard_required_confirmations = BlockDelta::new(1);
 			// Any tx missing from chain and mempool is immediately lost.
 			c.offboard_lost_tx_grace_period_secs = 0;
-			c.daemon_manual_sync = true;
+			c.daemon.manual_sync = true;
 		})
 		.boarded(sat(800_000))
 		.create().await;
@@ -427,7 +429,7 @@ async fn offboard_recovers_lost_finish_by_adopting_chain_tx() {
 	let wallet = ctx.bark_sdk("bark", &proxy)
 		.cfg(|c| {
 			c.offboard_required_confirmations = BlockDelta::new(1);
-			c.daemon_manual_sync = true;
+			c.daemon.manual_sync = true;
 		})
 		.boarded(sat(800_000))
 		.create().await;
@@ -475,7 +477,7 @@ async fn offboard_cancels_when_fees_change_after_lost_session() {
 
 	// Manual sync only, so the test controls each recovery step.
 	let wallet = ctx.bark_sdk("bark", &proxy)
-		.cfg(|c| c.daemon_manual_sync = true)
+		.cfg(|c| c.daemon.manual_sync = true)
 		.boarded(sat(800_000))
 		.create().await;
 
@@ -543,9 +545,12 @@ async fn offboard_returns_its_movement_id() {
 		.create().await;
 
 	let address = ctx.bitcoind().get_new_address();
+	let generation = refresh_generation(&wallet);
 	let sent = wallet.send_onchain(address.clone(), sat(100_000)).await.expect("send onchain");
 	ctx.generate_blocks(OFFBOARD_CONFIRMATIONS).await;
 	wallet.sync().await;
+	// The change gets a scheduled refresh.
+	assert_scheduled_since(&wallet, generation).await;
 	let offboard = wallet.offboard_all(address.clone()).await.expect("offboard");
 	assert_ne!(sent.movement_id, offboard.movement_id);
 
@@ -559,4 +564,52 @@ async fn offboard_returns_its_movement_id() {
 			.expect("offboard movement has a txid");
 		assert_eq!(txid, result.txid);
 	}
+}
+
+/// An on-chain send first moves its inputs into an arkoor, and the server
+/// refuses expired VTXOs as arkoor inputs. The send pays from the unexpired
+/// VTXO and leaves the expired one spendable for a refresh.
+#[tokio::test]
+async fn send_onchain_skips_expired_vtxos() {
+	let ctx = TestContext::new("bark_sdk/send_onchain_skips_expired_vtxos").await;
+	let srv = ctx.captaind("server").funded(btc(10)).create().await;
+	// Manual sync keeps the daemon from refreshing the expiring VTXO.
+	let wallet = ctx.bark_sdk("bark", &srv)
+		.cfg(|c| c.daemon.manual_sync = true)
+		.funded(sat(1_000_000))
+		.boarded(sat(500_000))
+		.create().await;
+
+	// A second board with the shortest lifetime the board builder accepts.
+	wallet.sync_onchain().await.unwrap();
+	let min_lifetime = wallet.config().vtxo_exit_margin.to_u32() + constants::BOARD_CONFIRMATIONS;
+	let expiry_height = wallet.chain().tip().await.unwrap()
+		+ BlockDelta::try_from(min_lifetime + 1).unwrap();
+	let board = wallet.board()
+		.expiry(expiry_height)
+		.amount(sat(100_000))
+		.build().await
+		.expect("board with a short expiry");
+	let expiring = board.vtxos[0];
+	ctx.generate_blocks(constants::BOARD_CONFIRMATIONS).await;
+	wallet.sync_pending_boards().await.unwrap();
+	let vtxo = wallet.get_vtxo_by_id(expiring).await.unwrap();
+	assert!(matches!(vtxo.state, VtxoState::Spendable), "board not registered: {:?}", vtxo.state);
+
+	let tip = wallet.chain().tip().await.unwrap();
+	let tip = ctx.generate_blocks(expiry_height.checked_blocks_since(tip).unwrap()).await;
+	wallet.chain().invalidate_caches().await;
+	assert!(tip >= expiry_height, "the VTXO should be expired, tip {tip} expiry {expiry_height}");
+
+	// The expired VTXO alone would cover the send, and it expires first.
+	let address = ctx.bitcoind().get_new_address();
+	wallet.send_onchain(address.clone(), sat(50_000)).await
+		.expect("the unexpired VTXO covers the send");
+	ctx.generate_blocks(1).await;
+	assert_eq!(ctx.bitcoind().get_received_by_address(&address), sat(50_000));
+
+	let vtxo = wallet.get_vtxo_by_id(expiring).await.unwrap();
+	assert!(matches!(vtxo.state, VtxoState::Spendable),
+		"the expired VTXO must not be spent: {:?}", vtxo.state,
+	);
 }

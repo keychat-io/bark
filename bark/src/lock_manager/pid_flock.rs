@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use super::{LockGuard, LockManager, PidLockError};
-use super::memory::MemoryLockManager;
+use super::internal_memory::InternalMemoryLockManager;
 
 /// File name used for the datadir-level PID lock.
 pub const LOCK_FILE: &str = "LOCK";
@@ -52,7 +52,7 @@ pub struct FlockPidLockManager {
 	// drop of the manager — at which point the OS releases the lock.
 	_pid_file: File,
 	datadir: PathBuf,
-	in_process: MemoryLockManager,
+	in_process: InternalMemoryLockManager,
 }
 
 impl FlockPidLockManager {
@@ -106,7 +106,7 @@ impl FlockPidLockManager {
 		Ok(Self {
 			_pid_file: file,
 			datadir,
-			in_process: MemoryLockManager::new(),
+			in_process: InternalMemoryLockManager::new(),
 		})
 	}
 
@@ -124,7 +124,7 @@ impl std::fmt::Debug for FlockPidLockManager {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl LockManager for FlockPidLockManager {
-	async fn try_lock(&self, key: &str) -> Option<Box<dyn LockGuard>> {
+	async fn try_lock(&self, key: &str) -> anyhow::Result<Option<Box<dyn LockGuard>>> {
 		self.in_process.try_lock(key).await
 	}
 
@@ -200,17 +200,29 @@ mod test {
 		let dir = tmp_dir();
 		let mgr = FlockPidLockManager::new(&dir).unwrap();
 
-		// The embedded MemoryLockManager shares its keyspace with the fcntl
-		// tests in this process. Keep fixtures disjoint without weakening contention.
-		let g = mgr.try_lock("bark.pid_flock.test.foo").await;
+		let g = mgr.try_lock("foo").await.unwrap();
 		assert!(g.is_some());
 
-		let busy = mgr.try_lock("bark.pid_flock.test.foo").await;
+		let busy = mgr.try_lock("foo").await.unwrap();
 		assert!(busy.is_none(), "same key should be blocked");
 
-		let g2 = mgr.try_lock("bark.pid_flock.test.bar").await;
+		let g2 = mgr.try_lock("bar").await.unwrap();
 		assert!(g2.is_some(), "different key should be free");
 
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[tokio::test]
+	async fn distinct_datadirs_dont_share_keys() {
+		let dir_a = tmp_dir();
+		let dir_b = tmp_dir();
+		let a = FlockPidLockManager::new(&dir_a).unwrap();
+		let b = FlockPidLockManager::new(&dir_b).unwrap();
+
+		let _g = a.try_lock("bark.distinct.datadirs").await.unwrap().unwrap();
+		assert!(b.try_lock("bark.distinct.datadirs").await.unwrap().is_some());
+
+		let _ = fs::remove_dir_all(&dir_a);
+		let _ = fs::remove_dir_all(&dir_b);
 	}
 }

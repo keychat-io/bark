@@ -1,5 +1,5 @@
 use super::*;
-use crate::actions::board::{Board, BoardRecovery, BoardRegistrationFailure, Progress, board_action_id};
+use crate::actions::board_legacy::{BoardLegacy as Board, BoardRecovery, BoardRegistrationFailure, Progress, board_action_id};
 use ark::test_util::dummy::DummyTestVtxoSpec;
 use bitcoin::{Network, Txid};
 use serde_json::json;
